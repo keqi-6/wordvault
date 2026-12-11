@@ -9,6 +9,10 @@ import {
   LEVEL_DAYS, MAX_LEVEL, ITEM_ERROR,
   nextLevel, dueAt, strengthOf, pickItemTypes, isoUtc,
 } from './srs.js';
+// M2 刷题：内容库只读（exam.db）+ 练习会话/错题本（practice_* 建在 wordvault.db）
+import { runMigrations } from './migrate.js';
+import { createExamService, createExamRouter } from './exam.js';
+import { createPracticeRouter, countPracticeStats } from './practice.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..', '..');
@@ -25,6 +29,9 @@ if (!fs.existsSync(DB_PATH)) {
 
 const db = new DatabaseSync(DB_PATH);
 db.exec('PRAGMA journal_mode = WAL');
+// M2：学习写入（review_*）与练习写入（practice_*）可能并发，统一等锁 5s，
+// 避免瞬时 SQLITE_BUSY 直接变成 500。题库连接在 exam.js 里同样设 busy_timeout。
+db.exec('PRAGMA busy_timeout = 5000');
 
 // node:sqlite 没有 better-sqlite3 的 transaction() 包装，自己实现一个
 function tx(fn) {
@@ -39,9 +46,19 @@ function tx(fn) {
   }
 }
 
+// M2 启动迁移：在 DB 打开后、注册路由前幂等建 practice_sessions / wrong_book / text_marks。
+// 重复启动无副作用（IF NOT EXISTS + PRAGMA user_version 标记）；这些表不写进 build_db.py 的 SCHEMA。
+const migration = runMigrations(db);
+
 const app = express();
 app.use(express.json({ limit: '2mb' }));
 app.use((req, res, next) => { res.setHeader('Access-Control-Allow-Origin', '*'); next(); });
+
+// M2 刷题路由：/api/exam/* 只读内容库（缺 data/exam.db 时 503，不阻塞本服务启动）；
+// /api/practice/* 读写 wordvault.db 的 practice_* 表；练习提交不碰 review_states。
+const exam = createExamService();
+app.use('/api/exam', createExamRouter(exam));
+app.use('/api/practice', createPracticeRouter({ db, exam, tx }));
 
 const firstLine = (s) => String(s || '').split('\n')[0];
 
@@ -69,7 +86,9 @@ app.get('/api/health', (req, res) => {
   const words = db.prepare('SELECT COUNT(*) c FROM words').get().c;
   const lit = db.prepare('SELECT COUNT(*) c FROM words WHERE lit = 1').get().c;
   const builtAt = db.prepare("SELECT value FROM settings WHERE key='built_at'").get();
-  res.json({ ok: true, words, lit, builtAt: builtAt ? builtAt.value : '', db: DB_PATH });
+  // examDb：题库（内容库）状态，ok/missing + 版本；缺库时其他既有字段照常返回
+  res.json({ ok: true, words, lit, builtAt: builtAt ? builtAt.value : '', db: DB_PATH,
+             examDb: exam.health() });
 });
 
 app.get('/api/settings', (req, res) => {
@@ -236,8 +255,13 @@ app.get('/api/stats', (req, res) => {
     'SUM(CASE WHEN s.total_reviews > 0 THEN 1 ELSE 0 END) touched, ' +
     'AVG(COALESCE(s.strength,0)) avg_strength ' +
     'FROM words w JOIN review_states s ON s.word_id = w.id WHERE w.lit = 1 GROUP BY w.scenario_major').all();
+  // M2：错题本未解决数 + 已交卷练习场次。表由启动迁移创建，正常路径一定存在；
+  // 仍用 try 兜底，保证 /api/stats 在旧库（未迁移）上不会整体 500。
+  let practice = { wrong: 0, practiceSubmitted: 0 };
+  try { practice = countPracticeStats(db); } catch { /* ignore */ }
   res.json({ total, touched, mastering, due, reviews, correct,
-             accuracy: reviews ? correct / reviews : 0, byError, byMajor });
+             accuracy: reviews ? correct / reviews : 0, byError, byMajor,
+             wrong: practice.wrong, practiceSubmitted: practice.practiceSubmitted });
 });
 
 // ---------------------------------------------------------------- 初始自评

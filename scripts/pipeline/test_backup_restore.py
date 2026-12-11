@@ -22,12 +22,15 @@ review_states / review_logs / error_stats 和 examples.is_machine=1 的机器译
   5. error_stats 恢复；
   6. 机器译文按 (lemma, en) 恢复；同句已有人工译文时不重复恢复机器译文；
   7. 同一份快照重复 restore 幂等（不产生重复行）；
-  8. 快照保留份数可配置（keep=2 → 只留 2 份）。
+  8. 快照保留份数可配置（keep=2 → 只留 2 份）；
+  9. backup_db_file：删库前整库 .db 快照可打开、含 review_states 与 practice_* 行、
+     WAL 里已提交的数据也在、keep 份数可配置且不与 JSON 快照互相覆盖。
 """
 from __future__ import annotations
 
 import importlib.util
 import json
+import re
 import shutil
 import sqlite3
 import sys
@@ -146,6 +149,62 @@ def make_new_db(path: Path) -> None:
         conn.commit()
     finally:
         conn.close()
+
+
+# M2 起 wordvault.db 里还有服务端迁移建的 practice_* 表（不在 build_db.SCHEMA 里）。
+# 整库快照必须把它们一起带走，所以测试库也建这三张表（列取最小集，只验证「表与行都在」）。
+PRACTICE_SCHEMA = """
+CREATE TABLE practice_sessions(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, paper_key TEXT NOT NULL, mode TEXT NOT NULL,
+  section TEXT, scope_json TEXT, answers_json TEXT, current_uid TEXT,
+  elapsed_sec INTEGER DEFAULT 0, revealed_uids TEXT DEFAULT '[]', result_json TEXT,
+  state_revision INTEGER DEFAULT 1, started_at TEXT, submitted_at TEXT);
+CREATE TABLE wrong_book(
+  uid TEXT PRIMARY KEY, paper_key TEXT, section TEXT, q_no INTEGER, word_id INTEGER,
+  wrong_count INTEGER DEFAULT 0, resolved INTEGER DEFAULT 0,
+  first_wrong_at TEXT, last_wrong_at TEXT, updated_at TEXT);
+CREATE TABLE text_marks(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, paper_key TEXT, section TEXT,
+  passage_index INTEGER, start_offset INTEGER, end_offset INTEGER,
+  text TEXT, word_id INTEGER, created_at TEXT);
+"""
+
+
+def make_practice_db(path: Path) -> sqlite3.Connection:
+    """造一个「用户已经在刷题」的库，并**保持连接打开**返回。
+
+    连接保持打开是为了让已提交的数据留在 -wal 里（未 checkpoint）——
+    这样能真正验证 backup_db_file 用的是 sqlite backup API，而不是只复制主文件
+    （复制主文件会漏掉 WAL 里的行）。
+    """
+    conn = sqlite3.connect(str(path))
+    conn.execute("PRAGMA journal_mode = WAL")
+    conn.executescript(OLD_SCHEMA + PRACTICE_SCHEMA)
+    conn.executemany("INSERT INTO words(id, lemma) VALUES(?,?)", [(1, "apple"), (2, "abandon")])
+    conn.executemany(
+        "INSERT INTO review_states(word_id,level,streak,due_at,last_review_at,"
+        "total_reviews,total_correct,strength,pre_known,mastering) VALUES(?,?,?,?,?,?,?,?,?,?)",
+        [
+            (1, 3, 2, "2026-12-05T01:02:03Z", "2026-12-01T00:00:00Z", 7, 5, 0.5734, 1, 2),
+            (2, 2, 1, "2026-12-09T18:00:00Z", "2026-12-02T18:00:00Z", 4, 3, 0.4, 0, 1),
+        ])
+    conn.execute(
+        "INSERT INTO practice_sessions(paper_key,mode,section,scope_json,answers_json,"
+        "current_uid,elapsed_sec,revealed_uids,state_revision,started_at,submitted_at) "
+        "VALUES('2026-06-1','full',NULL,'[\"a:b\"]','{}',NULL,120,'[]',3,"
+        "'2026-12-11T00:00:00Z','2026-12-11T00:10:00Z')")
+    conn.execute(
+        "INSERT INTO practice_sessions(paper_key,mode,section,scope_json,answers_json,"
+        "current_uid,elapsed_sec,revealed_uids,state_revision,started_at,submitted_at) "
+        "VALUES('2026-06-1','section','cloze','[]','{}',NULL,10,'[]',1,"
+        "'2026-12-11T01:00:00Z',NULL)")
+    conn.execute("INSERT INTO wrong_book(uid,paper_key,section,q_no,wrong_count,resolved) "
+                 "VALUES('2026-06-1:cloze:26','2026-06-1','cloze',26,2,0)")
+    conn.execute("INSERT INTO text_marks(paper_key,section,passage_index,start_offset,end_offset,"
+                 "text,created_at) VALUES('2026-06-1','cloze',0,10,20,'impose',"
+                 "'2026-12-11T02:00:00Z')")
+    conn.commit()
+    return conn
 
 
 def state_row(conn, wid: int):
@@ -280,6 +339,72 @@ def main() -> int:
         kept = sorted(backups.glob("pre_rebuild_*.json"))
         check("keep=2 时只保留最近 2 份", len(kept) == 2,
               ", ".join(p.name for p in kept))
+
+        # ---------- 9) 整库快照（M2 practice_* 兜底） ----------
+        print("\n[6] backup_db_file（删库前整库 .db 快照）")
+        check("build_db 暴露 backup_db_file()", callable(getattr(build_db, "backup_db_file", None)))
+
+        # 9a) 旧库不存在 → None，且不创建目录
+        no_dir = tmp / "db_backups_missing"
+        check("旧库不存在返回 None", build_db.backup_db_file(tmp / "nope.db", backup_dir=no_dir) is None)
+        check("旧库不存在时不创建备份目录", not no_dir.exists())
+
+        # 9b) 带 practice_* 的 WAL 库：快照可打开、行/表齐全
+        wal_db = tmp / "wal.db"
+        wal_backups = tmp / "db_backups"
+        wal_conn = make_practice_db(wal_db)
+        try:
+            snap_db = build_db.backup_db_file(wal_db, backup_dir=wal_backups, keep=5)
+        finally:
+            wal_conn.close()
+        check("返回 .db 快照且落在备份目录",
+              snap_db is not None and Path(snap_db).exists()
+              and Path(snap_db).parent == wal_backups and Path(snap_db).suffix == ".db",
+              str(snap_db))
+        check("命名符合 pre_rebuild_<ts>.db",
+              bool(re.fullmatch(r"pre_rebuild_\d{8}T\d{6}Z(_\d+)?\.db", Path(snap_db).name)),
+              Path(snap_db).name)
+
+        snap_conn = sqlite3.connect(str(snap_db))
+        try:
+            check("快照 quick_check=ok",
+                  snap_conn.execute("PRAGMA quick_check").fetchone()[0] == "ok")
+            tables = {r[0] for r in snap_conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'")}
+            check("快照含 review_states/practice_* 全部表",
+                  {"review_states", "practice_sessions", "wrong_book", "text_marks"} <= tables,
+                  ",".join(sorted(tables)))
+            check("快照含 review_states 行（2 行）",
+                  snap_conn.execute("SELECT COUNT(*) FROM review_states").fetchone()[0] == 2)
+            check("快照含 practice_sessions 行（WAL 内已提交数据也在，2 行）",
+                  snap_conn.execute("SELECT COUNT(*) FROM practice_sessions").fetchone()[0] == 2)
+            check("快照含 wrong_book 行（1 行，wrong_count=2）",
+                  snap_conn.execute("SELECT wrong_count FROM wrong_book").fetchone()[0] == 2)
+            check("快照含 text_marks 行（1 行）",
+                  snap_conn.execute("SELECT COUNT(*) FROM text_marks").fetchone()[0] == 1)
+        finally:
+            snap_conn.close()
+
+        # 9c) 同一秒内连续备份不覆盖（keep 足够大、不触发清理时文件名必不重复）
+        dedupe_dir = tmp / "db_backups_dedupe"
+        dedupe_names = set()
+        for _ in range(4):
+            dedupe_names.add(Path(build_db.backup_db_file(wal_db, backup_dir=dedupe_dir, keep=10)).name)
+        check("同一秒内多次备份文件名互不覆盖", len(dedupe_names) == 4,
+              ",".join(sorted(dedupe_names)))
+
+        # 9d) keep 份数：整库快照按 keep 清理，且不影响 JSON 快照
+        for _ in range(3):
+            build_db.backup_db_file(wal_db, backup_dir=wal_backups, keep=2)
+        kept_db = sorted(wal_backups.glob("pre_rebuild_*.db"))
+        check("keep=2 时只保留最近 2 份整库快照", len(kept_db) == 2,
+              ", ".join(p.name for p in kept_db))
+        check("整库快照不删除 JSON 快照（同目录共存）",
+              len(list(backups.glob("pre_rebuild_*.json"))) == 2)
+        shared = build_db.backup_db_file(wal_db, backup_dir=backups, keep=5)
+        check("整库快照与 JSON 快照同目录共存、命名不冲突",
+              Path(shared).exists() and len(list(backups.glob("pre_rebuild_*.json"))) == 2
+              and len(list(backups.glob("pre_rebuild_*.db"))) >= 1)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
         print(f"\n临时目录已清理: {tmp}")

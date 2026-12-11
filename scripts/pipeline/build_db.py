@@ -9,8 +9,10 @@ import argparse
 import bz2
 import hashlib
 import json
+import os
 import random
 import re
+import shutil
 import sqlite3
 import sys
 import tarfile
@@ -402,6 +404,9 @@ BACKUP_KEEP = 10                # 保留最近 N 份快照（--keep-backups 可�
 #      2) 在 dump_user_state() 里读出、在 restore_user_state() 里写回；
 #      3) **不要**写进上面的 SCHEMA —— 这些表由服务端启动迁移创建。
 #    漏掉任何一步，重建库都会静默清空那张表。
+#    ⚠️ 例外：M2 的 practice_sessions / wrong_book / text_marks **不进本清单**：
+#       它们按 paper_key/uid 组织，用 lemma 映射恢复的口径不适用；删库前的
+#       整库快照 data/backups/pre_rebuild_<ts>.db 是它们的兜底（见 backup_db_file()）。
 USER_DATA_TABLES = ("review_states", "review_logs", "error_stats", "examples:is_machine")
 
 
@@ -429,6 +434,80 @@ def _prune_backups(backup_dir: Path, keep: int) -> None:
             old.unlink()
         except OSError as exc:  # noqa: BLE001  清理失败不值得中断构建
             log(f"  ⚠️ 旧快照清理失败 {old.name}: {exc}")
+
+
+# ---- 整库快照（M2 practice_* 的兜底）----
+#
+# JSON 快照（dump_user_state）只覆盖 review_states / review_logs / error_stats /
+# 机器译文，这是 M0 的恢复口径。M2 起 wordvault.db 里还多了 practice_sessions /
+# wrong_book / text_marks（由 server/src/migrate.js 启动建表，**不在 SCHEMA 里**），
+# 删库重建会把它们一起清掉。因此删库前再落一份**整库文件快照**：
+#     data/backups/pre_rebuild_<ts>.db
+# 它只是兜底，**不自动 restore**（practice 表要按 uid/paper_key 恢复，口径留给 M3
+# 备份/恢复任务）。保留份数与 JSON 快照共用 --keep-backups。
+
+def _prune_db_backups(backup_dir: Path, keep: int) -> None:
+    """只保留最近 keep 份 pre_rebuild_*.db（整库快照），不动 JSON 快照。"""
+    if not keep or keep <= 0:
+        return
+    files = sorted(
+        Path(backup_dir).glob("pre_rebuild_*.db"),
+        key=lambda p: (p.stat().st_mtime_ns, p.name),
+        reverse=True,
+    )
+    for old in files[keep:]:
+        try:
+            old.unlink()
+        except OSError as exc:  # noqa: BLE001
+            log(f"  ⚠️ 旧整库快照清理失败 {old.name}: {exc}")
+
+
+def backup_db_file(
+    db_path: Path,
+    backup_dir: Path | None = None,
+    keep: int = BACKUP_KEEP,
+) -> Path | None:
+    """删库前把整个 wordvault.db 快照成 pre_rebuild_<ts>.db，返回快照路径。
+
+    旧库不存在 → 返回 None（首次构建，没有可备份的东西）。
+    用 sqlite3 的 backup API 而不是 shutil.copy2：wordvault.db 平时是 WAL 模式，
+    直接复制主文件会漏掉还留在 -wal 里的已提交数据；backup API 生成一个一致的
+    独立数据库文件（等价于「整文件复制」，但包含 WAL 内容）。backup 失败时回退
+    到整文件复制并告警，至少保住主文件内容。
+    """
+    db_path = Path(db_path)
+    if not db_path.exists():
+        return None
+    backup_dir = Path(backup_dir) if backup_dir is not None else BACKUP_DIR
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    path = backup_dir / f"pre_rebuild_{stamp}.db"
+    n = 1
+    while path.exists():                      # 同一秒内多次备份不覆盖
+        path = backup_dir / f"pre_rebuild_{stamp}_{n}.db"
+        n += 1
+    tmp_path = path.with_name(path.name + ".tmp")
+    try:
+        src = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        try:
+            dst = sqlite3.connect(str(tmp_path))
+            try:
+                src.backup(dst)
+            finally:
+                dst.close()
+        finally:
+            src.close()
+        os.replace(tmp_path, path)
+    except Exception as exc:  # noqa: BLE001
+        log(f"  ⚠️ sqlite backup API 失败，回退整文件复制: {exc}")
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+        shutil.copy2(db_path, path)
+    _prune_db_backups(backup_dir, keep)
+    return path
 
 
 def dump_user_state(
@@ -660,7 +739,7 @@ def main(argv: list[str] | None = None) -> None:
     )
     parser.add_argument(
         "--keep-backups", type=int, default=BACKUP_KEEP,
-        help=f"保留最近 N 份用户数据快照，默认 {BACKUP_KEEP}",
+        help=f"保留最近 N 份用户数据快照（JSON 快照 + 整库 .db 快照共用），默认 {BACKUP_KEEP}",
     )
     args = parser.parse_args(argv)
 
@@ -680,12 +759,22 @@ def main(argv: list[str] | None = None) -> None:
     db_existed = DB_PATH.exists()
     if args.no_backup:
         if db_existed:
-            log("  ⚠️ --no-backup：跳过用户数据快照。本次重建会清空 "
-                "review_states / review_logs / error_stats 和 is_machine=1 的机器译文。")
+            log("  ⚠️ --no-backup：跳过用户数据快照与整库快照。本次重建会清空 "
+                "review_states / review_logs / error_stats / is_machine=1 的机器译文，"
+                "以及 practice_sessions / wrong_book / text_marks。")
     elif db_existed:
         snapshot = dump_user_state(DB_PATH, keep=args.keep_backups)
         if not snapshot:
             log("  ⚠️ 旧库存在但没有取到用户数据快照，重建将继续（无可恢复数据）")
+        # 整库快照：practice_sessions / wrong_book / text_marks 的兜底（不自动 restore）。
+        # 失败只告警、不阻塞重建：review_* 已由 JSON 快照保护。
+        try:
+            file_snapshot = backup_db_file(DB_PATH, keep=args.keep_backups)
+        except Exception as exc:  # noqa: BLE001
+            file_snapshot = None
+            log(f"  ⚠️ 整库快照失败（practice_* 无兜底）: {exc}")
+        if file_snapshot:
+            log(f"  整库快照: {file_snapshot}（practice_* 不自动恢复，需要时手工从该文件取回）")
     else:
         log("  旧库不存在（首次构建），无需备份用户数据")
 
