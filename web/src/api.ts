@@ -1,7 +1,8 @@
 // 词穹 WordVault —— 接口封装。失败一律抛错，由调用方渲染「后端未启动」等提示，绝不返回假数据。
 import type {
-  AssessmentData, GraphData, Health, LayoutInfo, ReviewQueue, ReviewResult, SearchResult, SkyData, Stats,
-  WordDetail,
+  AssessmentData, ExamPaper, ExamQuestion, ExamSection, GraphData, Health, LayoutInfo, PracticeHistoryItem,
+  PracticeResult, PracticeSessionCreate, PracticeSessionView, RevealData, ReviewQueue, ReviewResult, SearchResult,
+  SkyData, Stats, WordDetail,
 } from './types';
 
 export const API_BASE = '/api';
@@ -15,10 +16,13 @@ export class BackendDownError extends Error {
 
 export class HttpError extends Error {
   status: number;
-  constructor(status: number, message: string) {
+  /** 错误响应体（若可解析为 JSON）：409 时含 state_revision 与当前 session，供前端按服务端为准恢复 */
+  payload: unknown;
+  constructor(status: number, message: string, payload?: unknown) {
     super(message);
     this.name = 'HttpError';
     this.status = status;
+    this.payload = payload;
   }
 }
 
@@ -39,13 +43,15 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
   window.clearTimeout(timer);
   if (!res.ok) {
     let msg = res.status + ' ' + res.statusText;
+    let payload: unknown = null;
     try {
       const j = (await res.json()) as { error?: string };
+      if (j && typeof j === 'object') payload = j;
       if (j && j.error) msg = j.error;
     } catch {
       /* 非 JSON 错误体，沿用状态码文本 */
     }
-    throw new HttpError(res.status, msg);
+    throw new HttpError(res.status, msg, payload);
   }
   try {
     return (await res.json()) as T;
@@ -80,6 +86,45 @@ export const api = {
     hinted: boolean;
   }) => req<ReviewResult>('/review/submit', { method: 'POST', body: JSON.stringify(body) }),
   exportCsvUrl: () => API_BASE + '/export/csv',
+
+  // -------------------------------------------------------------- M2 刷题
+  /** GET /api/exam/papers：套卷列表（服务端已按 year/month/set 倒序） */
+  examPapers: () => req<{ exam: string; papers: ExamPaper[] }>('/exam/papers'),
+  /** GET /api/exam/paper/:paperKey：单卷材料 + 题面（不含答案/解析） */
+  examPaper: (paperKey: string) =>
+    req<{ paper: ExamPaper; sections: ExamSection[]; questions: ExamQuestion[] }>(
+      '/exam/paper/' + encodeURIComponent(paperKey),
+    ),
+  examAudioUrl: (paperKey: string) => API_BASE + '/exam/audio/' + encodeURIComponent(paperKey),
+  practiceCreate: (paperKey: string, mode: 'full' | 'section' = 'full', section?: string) =>
+    req<PracticeSessionCreate>('/practice/sessions', {
+      method: 'POST',
+      body: JSON.stringify({ paper_key: paperKey, mode, ...(section ? { section } : {}) }),
+    }),
+  practiceSession: (id: number) => req<PracticeSessionView>('/practice/sessions/' + id),
+  /** PUT /api/practice/sessions/:id：答案/当前题/用时自动保存（带 state_revision 做乐观并发） */
+  practiceSave: (
+    id: number,
+    body: { answers: Record<string, string>; current_uid: string | null; elapsed_sec: number; state_revision?: number },
+  ) => req<{ ok: boolean; state_revision: number }>('/practice/sessions/' + id, {
+    method: 'PUT',
+    body: JSON.stringify(body),
+  }),
+  practiceReveal: (id: number, uid: string) =>
+    req<RevealData>('/practice/sessions/' + id + '/reveal', {
+      method: 'POST',
+      body: JSON.stringify({ uid }),
+    }),
+  practiceSubmit: (id: number) =>
+    req<PracticeResult & { ok: boolean; submitted_at: string; already_submitted?: boolean }>(
+      '/practice/sessions/' + id + '/submit',
+      { method: 'POST', body: '{}' },
+    ),
+  practiceResult: (id: number) => req<PracticeResult>('/practice/sessions/' + id + '/result'),
+  practiceHistory: (limit = 10) =>
+    req<{ history: PracticeHistoryItem[]; items: PracticeHistoryItem[]; count: number }>(
+      '/practice/history?limit=' + limit,
+    ),
 };
 
 export function errText(err: unknown): string {

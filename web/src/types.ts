@@ -286,3 +286,192 @@ export interface ReviewResult {
   due_at: string;
   errorType: string;
 }
+
+// ---------------------------------------------------------------- M2 刷题
+// 字段严格对应 server/src/exam.js 与 server/src/practice.js 实际下发的 JSON。
+
+/** 完整度：full 七题型齐全 / no_listening 缺听力 / no_listening_and_cloze 缺听力与选词 / writing_translation_only 仅写作翻译 */
+export type Completeness =
+  | 'full'
+  | 'no_listening'
+  | 'no_listening_and_cloze'
+  | 'writing_translation_only'
+  | (string & {});
+
+export interface PaperSectionRef {
+  section: string;
+  question_count: number;
+}
+
+/** GET /api/exam/papers 的一项（也是 session.paper 的形态） */
+export interface ExamPaper {
+  paper_key: string;
+  exam_type: string;
+  year: number;
+  month: number;
+  set_no: number;
+  completeness: Completeness;
+  has_listening: boolean;
+  has_cloze: boolean;
+  has_matching: boolean;
+  has_reading1: boolean;
+  has_reading2: boolean;
+  has_writing: boolean;
+  has_translation: boolean;
+  audio_path: string | null;
+  sections: PaperSectionRef[];
+  total_questions: number;
+}
+
+export interface ExamOption {
+  key: string;
+  text: string;
+}
+
+/** 题面（不含答案/解析；答案只在 submit/reveal 后出现） */
+export interface ExamQuestion {
+  uid: string;
+  section: string;
+  q_no: number | null;
+  q_index: number;
+  qtype: string;
+  group_key: string | null;
+  stem: string | null;
+  options: ExamOption[];
+}
+
+export interface WordBankItem {
+  key: string;
+  text: string;
+}
+
+export interface MatchingParagraph {
+  label: string;
+  text: string;
+}
+
+export interface ListeningLine {
+  speaker?: string | null;
+  en: string;
+  cn?: string | null;
+}
+
+export interface ListeningGroup {
+  key: string;
+  from: number;
+  to: number;
+  lines: ListeningLine[];
+}
+
+/** exam_sections.content_json 的已知键（其余键如 sentence_insights 不展示） */
+export interface ExamSectionContent {
+  // cloze
+  passage?: string;
+  word_bank?: WordBankItem[];
+  // matching
+  title?: string;
+  paragraphs?: MatchingParagraph[];
+  // reading1 / reading2
+  passage2?: string;
+  // listening
+  groups?: ListeningGroup[];
+  // writing
+  model_essay?: string;
+  model_essay_cn?: string;
+  // translation
+  reference_translation?: string;
+  // writing / translation 共用
+  prompt?: string;
+  [key: string]: unknown;
+}
+
+export interface ExamSection {
+  section: string;
+  group_key: string;
+  directions: string | null;
+  content: ExamSectionContent;
+  translation: { passage_translation?: string; [key: string]: unknown };
+  analysis_text: string | null;
+  status: string;
+}
+
+/** practice_sessions 的服务端会话形态 */
+export interface PracticeSession {
+  id: number;
+  paper_key: string;
+  mode: 'full' | 'section';
+  section: string | null;
+  answers: Record<string, string>;
+  revealed_uids: string[];
+  current_uid: string | null;
+  elapsed_sec: number;
+  state_revision: number;
+  started_at: string;
+  submitted_at: string | null;
+}
+
+/** GET /api/practice/sessions/:id */
+export interface PracticeSessionView {
+  session: PracticeSession;
+  paper: ExamPaper;
+  sections: ExamSection[];
+  questions: ExamQuestion[];
+}
+
+/** POST /api/practice/sessions */
+export interface PracticeSessionCreate {
+  session_id: number;
+  resumed: boolean;
+  session: PracticeSession;
+}
+
+/** POST /api/practice/sessions/:id/reveal */
+export interface RevealData {
+  uid: string;
+  answer: string | null;
+  answer_provenance: string | null;
+  source_ref: string | null;
+  analysis_text: string | null;
+}
+
+export interface SectionResult {
+  correct: number;
+  wrong: number;
+  unanswered: number;
+  no_key: number;
+  revealed: number;
+}
+
+export interface ResultDetail {
+  kind: 'objective' | 'subjective' | 'no_key';
+  verdict: 'correct' | 'wrong' | 'unanswered' | null;
+  choice: string | null;
+  answer: string | null;
+  analysis_text: string | null;
+  answer_provenance: string | null;
+  source_ref: string | null;
+  revealed: boolean;
+}
+
+/** POST /submit 与 GET /result 的结果体 */
+export interface PracticeResult {
+  correct: number;
+  wrong: number;
+  unanswered: number;
+  no_key: number;
+  accuracy: number;
+  per_section: Record<string, SectionResult>;
+  detail: Record<string, ResultDetail>;
+  note: string;
+}
+
+export interface PracticeHistoryItem {
+  id: number;
+  paper_key: string;
+  mode: string;
+  section: string | null;
+  submitted_at: string;
+  correct: number;
+  wrong: number;
+  accuracy: number;
+}

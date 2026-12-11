@@ -59,16 +59,19 @@ export default function TopBar() {
       <LayerToggles />
 
       <nav className="nav">
-        <button className={'btn' + (view === 'sky' ? ' active' : '')} onClick={() => setView('sky')}>
+        <button className={'btn' + (view === 'sky' ? ' active' : '')} data-view="sky" onClick={() => setView('sky')}>
           星空
         </button>
-        <button className={'btn' + (view === 'review' ? ' active' : '')} onClick={() => setView('review')}>
+        <button className={'btn' + (view === 'review' ? ' active' : '')} data-view="review" onClick={() => setView('review')}>
           复习
         </button>
-        <button className={'btn' + (view === 'stats' ? ' active' : '')} onClick={() => setView('stats')}>
+        <button className={'btn' + (view === 'practice' ? ' active' : '')} data-view="practice" onClick={() => setView('practice')}>
+          刷题
+        </button>
+        <button className={'btn' + (view === 'stats' ? ' active' : '')} data-view="stats" onClick={() => setView('stats')}>
           统计
         </button>
-        <button className={'btn' + (view === 'assessment' ? ' active' : '')} onClick={() => setView('assessment')}>
+        <button className={'btn' + (view === 'assessment' ? ' active' : '')} data-view="assessment" onClick={() => setView('assessment')}>
           初始自评
         </button>
       </nav>

@@ -4,7 +4,7 @@ import { api, BackendDownError, errText } from './api';
 import type { ClusterInfo, LayoutInfo, LayoutMeta, Major, Star, Stats, WordDetail } from './types';
 import type { DisplayMode } from './three/starfield';
 
-export type View = 'sky' | 'review' | 'stats' | 'assessment';
+export type View = 'sky' | 'review' | 'stats' | 'assessment' | 'practice';
 export type LayerKey = 'semantic' | 'morphology' | 'scenario';
 export type Layers = Record<LayerKey, boolean>;
 /** 0 全景 / 1 大区 / 2 子类（可见单词星） */
