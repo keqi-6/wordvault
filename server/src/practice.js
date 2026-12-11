@@ -12,6 +12,9 @@ import express from 'express';
 import { OBJECTIVE_QTYPES, SECTION_ORDER, SECTION_SET, SUBJECTIVE_SECTIONS } from './exam.js';
 
 export const SESSION_MODES = new Set(['full', 'section']);
+// M3 错题重做：body.mode 只决定入口语义（勾选重做 / 全部重做），落库统一记为 mode='wrong'。
+export const REDO_MODES = new Set(['wrong', 'wrong_redo']);
+export const REDO_MAX_UIDS = 500;
 export const RESULT_NOTE = '客观题正确率=正确/(正确+错误)，非官方答案';
 
 function isoUtc(d = new Date()) {
@@ -79,6 +82,10 @@ export function createPracticeRouter({ db, exam, tx, log = console.log }) {
     active: db.prepare(
       "SELECT * FROM practice_sessions WHERE paper_key = ? AND mode = ? AND IFNULL(section, '') = ? " +
         'AND submitted_at IS NULL ORDER BY id DESC LIMIT 1',
+    ),
+    activeWrong: db.prepare(
+      "SELECT * FROM practice_sessions WHERE paper_key = ? AND mode = 'wrong' " +
+        'AND submitted_at IS NULL ORDER BY id DESC',
     ),
     insert: db.prepare(
       'INSERT INTO practice_sessions(paper_key, mode, section, scope_json, answers_json, current_uid, ' +
@@ -176,6 +183,62 @@ export function createPracticeRouter({ db, exam, tx, log = console.log }) {
       const id = Number(inserted.lastInsertRowid);
       const row = q.session.get(id);
       log(`[practice] 新建会话 #${id} ${paperKey} ${mode}${section ? '/' + section : ''}（${scope.length} 题）`);
+      res.status(201).json({ session_id: id, resumed: false, session: sessionJson(row) });
+    } catch (err) {
+      res.status(500).json({ error: String(err && err.message ? err.message : err) });
+    }
+  });
+
+  // ------------------------------------------------------------------ 错题重做
+  // POST /api/practice/redo {paper_key, uids:[...], mode:'wrong'|'wrong_redo'}
+  // 从 wrong_book 勾选/全部重做：新建 mode='wrong' 会话，scope_json 就是 uids（按套卷题序固定）。
+  // 校验 uids 全部属于该 paper_key 的题目；同 paper_key + 同 scope 的未交卷 wrong 会话直接复用（resumed=true）。
+  // 判分/交卷沿用通用逻辑：只判 scope 内题目；答对且未 reveal → wrong_book.resolved=1。
+  router.post('/redo', (req, res) => {
+    try {
+      const body = req.body || {};
+      const paperKey = String(body.paper_key || '').trim();
+      const redoMode = String(body.mode || 'wrong');
+      if (!paperKey) return res.status(400).json({ error: 'paper_key required' });
+      if (!REDO_MODES.has(redoMode)) {
+        return res.status(400).json({ error: "mode 必须是 'wrong' 或 'wrong_redo'" });
+      }
+      if (!Array.isArray(body.uids)) return res.status(400).json({ error: 'uids 必须是数组' });
+      if (!body.uids.length) return res.status(400).json({ error: 'uids 不能为空' });
+      if (body.uids.length > REDO_MAX_UIDS) {
+        return res.status(400).json({ error: `uids 一次最多 ${REDO_MAX_UIDS} 个` });
+      }
+      const rawUids = body.uids.map((v) => String(v == null ? '' : v).trim());
+      if (rawUids.some((u) => !u)) return res.status(400).json({ error: 'uids 含空值' });
+      const requested = [...new Set(rawUids)];
+
+      if (!exam.ensure()) {
+        return res.status(503).json({ error: '题库未就绪（缺少 data/exam.db）', detail: exam.error });
+      }
+      const detail = exam.getPaperDetail(paperKey);
+      if (!detail) return res.status(404).json({ error: 'paper not found: ' + paperKey });
+      // 按套卷题序固定 scope 顺序（学科顺序 + q_index），与整卷/题型会话一致
+      const orderOf = new Map(detail.questions.map((it, i) => [it.uid, i]));
+      const notInPaper = requested.filter((uid) => !orderOf.has(uid));
+      if (notInPaper.length) {
+        return res.status(400).json({
+          error: 'uids 中存在不属于该套卷的题目: ' + notInPaper.slice(0, 5).join(','),
+          invalid_uids: notInPaper.slice(0, 50),
+        });
+      }
+      const scope = requested.slice().sort((a, b) => orderOf.get(a) - orderOf.get(b));
+      const scopeJson = JSON.stringify(scope);
+
+      const existing = q.activeWrong.all(paperKey).find((row) => row.scope_json === scopeJson);
+      if (existing) {
+        return res.json({ session_id: existing.id, resumed: true, session: sessionJson(existing) });
+      }
+
+      const now = isoUtc();
+      const inserted = q.insert.run(paperKey, 'wrong', null, scopeJson, '{}', null, 0, '[]', 1, now);
+      const id = Number(inserted.lastInsertRowid);
+      const row = q.session.get(id);
+      log(`[practice] 新建错题重做会话 #${id} ${paperKey}（${scope.length} 题，入口 ${redoMode}）`);
       res.status(201).json({ session_id: id, resumed: false, session: sessionJson(row) });
     } catch (err) {
       res.status(500).json({ error: String(err && err.message ? err.message : err) });

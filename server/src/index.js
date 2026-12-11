@@ -13,6 +13,9 @@ import {
 import { runMigrations } from './migrate.js';
 import { createExamService, createExamRouter } from './exam.js';
 import { createPracticeRouter, countPracticeStats } from './practice.js';
+// M3：划词生词本（text_marks）+ 通用「加入复习」+ 学习数据备份/恢复（只导出个人记录）
+import { createMarksRouter, createReviewAddHandler, countMarks } from './marks.js';
+import { createBackupRouter } from './backup.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..', '..');
@@ -51,6 +54,9 @@ function tx(fn) {
 const migration = runMigrations(db);
 
 const app = express();
+// M3 备份导入：一份完整备份含 review_states 全量（~2.6 万行），体积可达数 MB，
+// 只为 /api/import/backup 放宽 JSON 上限；其余接口维持 2mb 不放宽。
+app.use('/api/import/backup', express.json({ limit: '32mb' }));
 app.use(express.json({ limit: '2mb' }));
 app.use((req, res, next) => { res.setHeader('Access-Control-Allow-Origin', '*'); next(); });
 
@@ -59,6 +65,10 @@ app.use((req, res, next) => { res.setHeader('Access-Control-Allow-Origin', '*');
 const exam = createExamService();
 app.use('/api/exam', createExamRouter(exam));
 app.use('/api/practice', createPracticeRouter({ db, exam, tx }));
+// M3：划词生词本（/api/marks）、通用「加入复习」（/api/review/add）、备份恢复（/api/export|import/backup）
+app.use('/api/marks', createMarksRouter({ db, exam, tx }));
+app.post('/api/review/add', createReviewAddHandler({ db, tx }));
+app.use('/api', createBackupRouter({ db, tx }));
 
 const firstLine = (s) => String(s || '').split('\n')[0];
 
@@ -259,9 +269,11 @@ app.get('/api/stats', (req, res) => {
   // 仍用 try 兜底，保证 /api/stats 在旧库（未迁移）上不会整体 500。
   let practice = { wrong: 0, practiceSubmitted: 0 };
   try { practice = countPracticeStats(db); } catch { /* ignore */ }
+  // M3：划词标记数（WrongBookView 顶栏/统计用；表由启动迁移创建，旧库兜底为 0）
+  const marks = countMarks(db);
   res.json({ total, touched, mastering, due, reviews, correct,
              accuracy: reviews ? correct / reviews : 0, byError, byMajor,
-             wrong: practice.wrong, practiceSubmitted: practice.practiceSubmitted });
+             wrong: practice.wrong, practiceSubmitted: practice.practiceSubmitted, marks });
 });
 
 // ---------------------------------------------------------------- 初始自评
