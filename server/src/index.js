@@ -12,6 +12,7 @@ import {
 // M2 刷题：内容库只读（exam.db）+ 练习会话/错题本（practice_* 建在 wordvault.db）
 import { runMigrations } from './migrate.js';
 import { createExamService, createExamRouter } from './exam.js';
+import { createExplainService } from './explain.js';
 import { createPracticeRouter, countPracticeStats } from './practice.js';
 // M3：划词生词本（text_marks）+ 通用「加入复习」+ 学习数据备份/恢复（只导出个人记录）
 import { createMarksRouter, createReviewAddHandler, countMarks } from './marks.js';
@@ -64,6 +65,8 @@ app.use((req, res, next) => { res.setHeader('Access-Control-Allow-Origin', '*');
 // /api/practice/* 读写 wordvault.db 的 practice_* 表；练习提交不碰 review_states。
 const exam = createExamService();
 app.use('/api/exam', createExamRouter(exam));
+// M4：复习解析（morphemes 拆解）与答错关系提示（relations），只读 wordvault.db
+const explain = createExplainService(db);
 app.use('/api/practice', createPracticeRouter({ db, exam, tx }));
 // M3：划词生词本（/api/marks）、通用「加入复习」（/api/review/add）、备份恢复（/api/export|import/backup）
 app.use('/api/marks', createMarksRouter({ db, exam, tx }));
@@ -449,6 +452,17 @@ function meaningZh2EnItem(w) {
            answer: w.lemma, source: 'glossary', source_ref: '' };
 }
 
+// 把句中目标词（词边界、大小写不敏感）替换成 ____，供真题语境题使用；未命中返回 ''。
+// 用 lookaround 而不是 \b：lemma 可能带连字符，\b 在词尾/连字符处的行为不可靠。
+function blankWordInSentence(sentence, lemma) {
+  const target = String(lemma || '').trim();
+  if (!target || !sentence) return '';
+  const escaped = target.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const re = new RegExp('(?<![A-Za-z])' + escaped + '(?![A-Za-z])', 'gi');
+  const blanked = String(sentence).replace(re, '____');
+  return blanked === sentence ? '' : blanked;
+}
+
 // 本轮为一个词生成 2–3 道题。顺序由 pickItemTypes 决定：错误类型补练在前，level 基础池补足。
 // listening 的数据保留在 quiz_items（500 句），但本轮不接入：前端还没有音频题设计，task-8 再定。
 function itemsForWord(w) {
@@ -458,8 +472,10 @@ function itemsForWord(w) {
   const out = [];
   for (const t of chosen) {
     if (t === 'context') {
-      // 语境题：直接用 quiz_items 里现成的挖空句（旧实现把它 fallback 成单词本身，原句被丢弃）；
-      // 选项和答案用该词的中文释义，使它成为一道可作答的「语境选义」题。
+      // 语境题优先级（M4 task-10）：
+      //   1) quiz_items 里现成的真题挖空句（479 条）；
+      //   2) 动态从 exam.db 取一句含该词的真题原句，挖空后作语境题（不写 quiz_items/examples）；
+      //   3) 都没有 → 回退词义题，不把单词本身冒充语境。
       const row = db.prepare("SELECT * FROM quiz_items WHERE word_id = ? AND item_type = 'context' LIMIT 1").get(w.id);
       const correct = firstLine(w.translation);
       if (row && row.prompt && correct) {
@@ -468,7 +484,18 @@ function itemsForWord(w) {
                    answer: correct, source: row.source || 'exam', source_ref: row.source_ref || '' });
         continue;
       }
-      // 该词没有语境题（只有 479 个词有）→ 回退到词义题，不把单词本身冒充语境
+      if (correct) {
+        const hit = exam.findContextSentence(w.lemma);
+        const blanked = hit ? blankWordInSentence(hit.sentence, w.lemma) : '';
+        if (hit && blanked) {
+          out.push({ item_type: 'context', prompt: blanked,
+                     options: shuffled([correct].concat(distractorTranslations(w, 3))),
+                     answer: correct, source: 'exam-context',
+                     source_ref: (hit.paper_key || '') + '/' + (hit.section || '') });
+          continue;
+        }
+      }
+      // 该词既无现成语境题、真题句里也找不到 → 回退到词义题
       const fallback = meaningEn2ZhItem(w);
       if (fallback) out.push(fallback);
       continue;
@@ -493,7 +520,14 @@ function itemsForWord(w) {
     }
     // collocation 没有题库/搭配数据时不出题，不编造搭配
   }
-  return out;
+  // M4：每个 review item 都带 explanation（无数据时为空串），有关系时附 relations。
+  if (!out.length) return out;
+  const info = explain.explainWord(w);
+  return out.map((item) => {
+    const next = { ...item, explanation: info.explanation };
+    if (info.relations.length) next.relations = info.relations;
+    return next;
+  });
 }
 
 // 到期队列条件：lit 词、复习过的词、自评认识过的词，以及自评答错（strength 0.05、due=now）的词。
@@ -613,9 +647,13 @@ app.post('/api/review/round', (req, res) => {
       }
     }
   });
+  // M4：仅针对本轮答错的题型给关系提示（morphology 优先、semantic 次之）。
+  // hints 契约：[{lemma, layer, kind, translation, error_type}]，最多 2 条；无关系/全对 → []。
+  const hintErrorTypes = [...new Set(errorTypes)];
+  const hints = hintErrorTypes.length ? explain.hintsForWord(wordId, hintErrorTypes) : [];
   res.json({ ok: true, word_id: wordId, levelBefore, levelAfter, correctCount, total,
              hinted: anyHinted, streak, strength, due_at: due,
-             errorTypes: [...new Set(errorTypes)] });
+             errorTypes: hintErrorTypes, hints });
 });
 
 // ---------------------------------------------------------------- 导出

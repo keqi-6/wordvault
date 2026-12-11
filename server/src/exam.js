@@ -34,6 +34,72 @@ function parseJson(text, fallback) {
   }
 }
 
+// ---------------------------------------------------------------- 真题语境索引（M4 task-10）
+// 复习时动态从 exam_sections 取含目标词的句子做 context 题（不写 quiz_items/examples）。
+// 质量门槛（蓝图 §7 第 3 条）：只取 status='ok'、按 [.!?] 切句、长度 20–240、去重；
+// 语境题优先 cloze 挖空句之外的原句，材料范围限定 passage / paragraphs / groups.lines。
+const CONTEXT_SECTION_ORDER = ['cloze', 'reading1', 'reading2', 'matching', 'listening'];
+const CONTEXT_SECTION_PRIORITY = new Map(CONTEXT_SECTION_ORDER.map((s, i) => [s, i]));
+const CONTEXT_MIN_LEN = 20;
+const CONTEXT_MAX_LEN = 240;
+
+/** 按句末标点 [.!?] 切句；合并连续空白，去掉首尾空白。 */
+function splitContextSentences(text) {
+  const normalized = String(text == null ? '' : text).replace(/\s+/g, ' ').trim();
+  if (!normalized) return [];
+  return normalized
+    .split(/(?<=[.!?])\s+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+/**
+ * 从一节材料的 content 里抽取可当语境的英文文本：
+ *   cloze      → passage
+ *   reading1/2 → passage / passage2（导入层都是字符串，兼容少数数组/对象写法）
+ *   matching   → paragraphs[].text
+ *   listening  → groups[].lines[].en
+ * writing/translation 的中文提示词与范文不参与（避免生成中文提示）。
+ */
+function extractContextTexts(section, content) {
+  const texts = [];
+  const pushString = (v) => {
+    if (typeof v === 'string' && v.trim()) texts.push(v);
+  };
+  const pushPassage = (v) => {
+    if (typeof v === 'string') pushString(v);
+    else if (Array.isArray(v)) for (const item of v) pushString(item && (item.text || item.en));
+  };
+  if (!content || typeof content !== 'object') return texts;
+  if (section === 'cloze') {
+    pushPassage(content.passage);
+  } else if (section === 'reading1' || section === 'reading2') {
+    pushPassage(content.passage);
+    pushPassage(content.passage2);
+  } else if (section === 'matching') {
+    if (Array.isArray(content.paragraphs)) {
+      for (const p of content.paragraphs) if (p && typeof p.text === 'string') pushString(p.text);
+    }
+  } else if (section === 'listening') {
+    if (Array.isArray(content.groups)) {
+      for (const g of content.groups) {
+        if (!g || !Array.isArray(g.lines)) continue;
+        for (const line of g.lines) if (line && typeof line.en === 'string') pushString(line.en);
+      }
+    }
+  }
+  return texts;
+}
+
+function escapeRegExp(text) {
+  return String(text).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/** 词边界、大小写不敏感的整词正则（lemmas 都是单个单词/短语，不用 \b 以兼容连字符）。 */
+function wordBoundaryRegex(word) {
+  return new RegExp('(?<![A-Za-z])' + escapeRegExp(word) + '(?![A-Za-z])', 'i');
+}
+
 const sectionIndex = (s) => {
   const i = SECTION_ORDER.indexOf(s);
   return i < 0 ? SECTION_ORDER.length : i;
@@ -78,6 +144,9 @@ export function createExamService({ dbPath = process.env.WORDVAULT_EXAM_DB || DE
     error: '',
     lastOpenAttempt: 0,
     audioRoot: '',
+    // 真题语境索引：首次 findContextSentence 时构建，之后只在内存查（不重复遍历 480 节材料）
+    contextIndex: null,
+    contextCache: new Map(),
   };
   let stmts = null;
 
@@ -111,6 +180,9 @@ export function createExamService({ dbPath = process.env.WORDVAULT_EXAM_DB || DE
       }
       state.db = db;
       loadMeta();
+      // 重新打开题库后旧的语境索引/查询缓存作废（例如题库晚于服务导入完成）
+      state.contextIndex = null;
+      state.contextCache.clear();
       stmts = {
         paperList: db.prepare(
           'SELECT * FROM exam_papers WHERE exam_type = ? ORDER BY year DESC, month DESC, set_no DESC',
@@ -127,6 +199,10 @@ export function createExamService({ dbPath = process.env.WORDVAULT_EXAM_DB || DE
           "SELECT word_id FROM exam_question_words WHERE uid = ? AND role = 'cloze_answer' LIMIT 1",
         ),
         audioPaper: db.prepare('SELECT paper_key, audio_path FROM exam_papers WHERE paper_key = ?'),
+        // 语境索引的原料：只读 status='ok' 的材料行；首查时才真正扫描/构建
+        contextSections: db.prepare(
+          "SELECT paper_key, section, group_key, content_json FROM exam_sections WHERE status = 'ok'",
+        ),
       };
       return true;
     } catch (err) {
@@ -275,6 +351,110 @@ export function createExamService({ dbPath = process.env.WORDVAULT_EXAM_DB || DE
   }
 
   /**
+   * 懒加载真题语境句子索引（首次调用构建，之后查内存）。
+   * 返回数组，元素 { sentence, paper_key, section }；
+   * 排序 = 材料优先级（cloze → reading1/2 → matching → listening）+ paper_key + 句子长度，
+   * 同句只保留第一次出现（去重），保证同一词每次返回同一句（可测试、可缓存）。
+   */
+  function buildContextIndex() {
+    if (state.contextIndex) return state.contextIndex;
+    const entries = [];
+    const seen = new Set();
+    // 题库尚未就绪/查询失败时不缓存空索引，等题库导入后下一次调用自动重建
+    if (!ensure()) return entries;
+    let rows = [];
+    try {
+      rows = stmts.contextSections.all();
+    } catch (err) {
+      return entries;
+    }
+    const raw = [];
+    for (const row of rows) {
+      const section = String(row.section || '');
+      const priority = CONTEXT_SECTION_PRIORITY.has(section) ? CONTEXT_SECTION_PRIORITY.get(section) : 99;
+      if (priority === 99) continue;
+      const content = parseJson(row.content_json, null);
+      if (!content) continue;
+      for (const text of extractContextTexts(section, content)) {
+        for (const sentence of splitContextSentences(text)) {
+          if (sentence.length < CONTEXT_MIN_LEN || sentence.length > CONTEXT_MAX_LEN) continue;
+          // cloze 挖空句带 __(26)__ 占位：既没法再挖一次，也容易和答案撞车，直接跳过
+          if (sentence.includes('__')) continue;
+          raw.push({
+            sentence,
+            paper_key: String(row.paper_key || ''),
+            section,
+            priority,
+          });
+        }
+      }
+    }
+    raw.sort((a, b) => (
+      a.priority - b.priority
+      || String(a.paper_key).localeCompare(String(b.paper_key))
+      || a.sentence.length - b.sentence.length
+    ));
+    for (const item of raw) {
+      const lower = item.sentence.toLowerCase();
+      if (seen.has(lower)) continue;
+      seen.add(lower);
+      entries.push({ sentence: item.sentence, paper_key: item.paper_key, section: item.section });
+    }
+    state.contextIndex = entries;
+    return entries;
+  }
+
+  /**
+   * 取一句含该词的真题原句：{ sentence, paper_key, section }（zh 目前题库没有句级中文，缺省）。
+   * 匹配规则：大小写不敏感、词边界、整词；找不到返回 null（调用方回退词义题）。
+   * 同一词可能有多个候选句：优先句首大写、无中文夹注、长度适中的句子（同分时按索引顺序，
+   * 即材料优先级 cloze → 阅读 → 匹配 → 听力）。结果按词缓存。
+   */
+  function findContextSentence(word) {
+    const target = String(word == null ? '' : word).trim();
+    if (!target || /[^\x00-\x7F]/.test(target)) return null;
+    if (state.contextCache.has(target)) return state.contextCache.get(target);
+    const index = buildContextIndex();
+    let found = null;
+    if (index.length) {
+      const re = wordBoundaryRegex(target);
+      const globalRe = new RegExp(re.source, 'gi');
+      const lowerTarget = target.toLowerCase();
+      let bestScore = -1;
+      for (const entry of index) {
+        if (!re.test(entry.sentence)) continue;
+        const sentence = entry.sentence;
+        let score = 0;
+        // 句首大写/数字：过滤掉段落抽取导致的半句小写开头
+        if (/^["'(]?[A-Z0-9]/.test(sentence)) score += 3;
+        // 无中文夹注（cloze 原文会带 (灵丹妙药) 这类注释）
+        if (!/[\u3400-\u9fff]/.test(sentence)) score += 2;
+        // 长度适中：太短缺语境，太长读着累（已限定 20–240）
+        if (sentence.length >= 60 && sentence.length <= 160) score += 1;
+        // 句里还有该词的变形（emissions/emitted…）时挖空会漏答案，扣分避开
+        const lowerSentence = sentence.toLowerCase();
+        const exactCount = (sentence.match(globalRe) || []).length;
+        let formCount = 0;
+        for (let i = lowerSentence.indexOf(lowerTarget); i >= 0; i = lowerSentence.indexOf(lowerTarget, i + 1)) formCount += 1;
+        if (formCount > exactCount) score -= 2;
+        if (score > bestScore) {
+          bestScore = score;
+          found = { sentence, paper_key: entry.paper_key, section: entry.section };
+        }
+      }
+    }
+    // 命中/未命中都缓存；题库重新打开时 open() 会清空缓存，避免缺库期间的 null 固化
+    if (state.contextCache.size > 20000) state.contextCache.clear();
+    state.contextCache.set(target, found);
+    return found;
+  }
+
+  /** 语境索引规模（调试用；构建前为 0，不触发构建）。 */
+  function contextIndexSize() {
+    return state.contextIndex ? state.contextIndex.length : 0;
+  }
+
+  /**
    * 音频定位：paper.audio_path 相对 audio_root。
    * 返回 { ok, path?, size?, error?, status? }；status 用于路由层选 404/400。
    */
@@ -311,6 +491,8 @@ export function createExamService({ dbPath = process.env.WORDVAULT_EXAM_DB || DE
     }
     state.db = null;
     stmts = null;
+    state.contextIndex = null;
+    state.contextCache.clear();
   }
 
   // 启动时尝试打开一次：缺库只 log 警告，不退出（不阻塞服务启动）
@@ -331,6 +513,8 @@ export function createExamService({ dbPath = process.env.WORDVAULT_EXAM_DB || DE
     getQuestionRows,
     getQuestionRow,
     getClozeWordId,
+    findContextSentence,
+    contextIndexSize,
     resolveAudio,
     close,
   };
