@@ -395,11 +395,11 @@ export interface ExamSection {
   status: string;
 }
 
-/** practice_sessions 的服务端会话形态 */
+/** practice_sessions 的服务端会话形态；mode='wrong' 是 M3 错题重做会话 */
 export interface PracticeSession {
   id: number;
   paper_key: string;
-  mode: 'full' | 'section';
+  mode: 'full' | 'section' | 'wrong' | (string & {});
   section: string | null;
   answers: Record<string, string>;
   revealed_uids: string[];
@@ -474,4 +474,95 @@ export interface PracticeHistoryItem {
   correct: number;
   wrong: number;
   accuracy: number;
+}
+
+// ---------------------------------------------------------------- M3 错题本 / 划词 / 备份
+// 字段严格对应 server/src/practice.js（/wrong、/redo）、marks.js（/api/marks）与 backup.js。
+
+/** 错题本一行：wrong_book ⨝ exam_questions（跨库在服务端 JS 层合并） */
+export interface WrongBookItem {
+  uid: string;
+  paper_key: string;
+  section: string;
+  q_no: number | null;
+  stem: string | null;
+  options: ExamOption[];
+  wrong_count: number;
+  resolved: number;
+  last_wrong_at: string | null;
+  first_wrong_at: string | null;
+  word_id: number | null;
+}
+
+/** GET /api/practice/wrong */
+export interface WrongBookResponse {
+  wrong: WrongBookItem[];
+  items: WrongBookItem[];
+  count: number;
+  only_unresolved: boolean;
+  exam_available: boolean;
+}
+
+/** POST /api/practice/redo */
+export interface RedoSessionCreate {
+  session_id: number;
+  resumed: boolean;
+  session: PracticeSession;
+}
+
+/** 一条划词（text_marks）：offset 是相对「段落原文」的 UTF-16 半开区间 [start, end) */
+export interface TextMark {
+  id: number;
+  paper_key: string;
+  section: string | null;
+  passage_index: number | null;
+  start_offset: number | null;
+  end_offset: number | null;
+  text: string;
+  word_id: number | null;
+  word_lemma: string | null;
+  created_at: string;
+}
+
+/** GET /api/marks */
+export interface MarksResponse {
+  marks: TextMark[];
+  items: TextMark[];
+  count: number;
+  exams: string | null;
+  exam_available: boolean;
+}
+
+/** 备份里的六张用户表计数（backup.js counts） */
+export interface BackupCounts {
+  review_states: number;
+  review_logs: number;
+  error_stats: number;
+  practice_sessions: number;
+  wrong_book: number;
+  text_marks: number;
+}
+
+/** GET /api/export/backup 的响应体，同时也是 POST /api/import/backup 的 data */
+export interface BackupData {
+  version: number;
+  exported_at: string;
+  counts: BackupCounts;
+  review_states: unknown[];
+  review_logs: unknown[];
+  error_stats: unknown[];
+  practice_sessions: unknown[];
+  wrong_book: unknown[];
+  text_marks: unknown[];
+}
+
+/** POST /api/import/backup */
+export interface ImportResult {
+  ok: boolean;
+  mode: 'merge' | 'replace';
+  imported: BackupCounts;
+  skipped: Record<string, number>;
+  safety_backup: string | null;
+  safety_backup_bytes: number;
+  backup_dir: string;
 }

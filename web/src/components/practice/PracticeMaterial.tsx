@@ -1,8 +1,12 @@
 // 左侧材料：按题型渲染 passage / 词库 / 段落 / 听力文本 / 写作翻译题面。
 // 题面（stem/options）来自 GET /api/practice/sessions/:id，不含答案/解析；
 // 写作/翻译的范文与参考译文只在交卷后的结果页展示（见 ResultView）。
-import type { ExamPaper, ExamQuestion, ExamSection } from '../../types';
+//
+// M3 划词：reading1/reading2 的 passage、matching 的每个段落、cloze passage 均可「选中文字 → 标记为生词」；
+// 已保存的 text_marks 按 UTF-16 偏移渲染高亮。听力不划词（原文是逐句结构，不做偏移锚定）。
+import type { ExamPaper, ExamQuestion, ExamSection, TextMark } from '../../types';
 import { sectionZh } from './shared';
+import MarkableText, { findClozeBlanks, marksFor } from '../wrongbook/markText';
 
 interface Props {
   paper: ExamPaper;
@@ -12,23 +16,38 @@ interface Props {
   answers: Record<string, string>;
   currentUid: string | null;
   audioUrl: string;
+  marks: TextMark[];
   onSelectQuestion: (uid: string) => void;
   onPickChoice: (uid: string, key: string) => void;
+  onMarkCreated: (mark: TextMark) => void;
+  onMarkClick: (mark: TextMark) => void;
+  onMarkMessage: (msg: string) => void;
 }
 
-/** cloze 段落里的 __(26)__ 挖空 */
-const BLANK_RE = /(__\(\d+\)__)/g;
-const BLANK_ONE_RE = /^__\((\d+)\)__$/;
+/** 材料里可划词的段落共用参数 */
+interface MarkCtx {
+  paperKey: string;
+  marks: TextMark[];
+  onMarkCreated: (mark: TextMark) => void;
+  onMarkClick: (mark: TextMark) => void;
+  onMarkMessage: (msg: string) => void;
+}
 
 function ClozeMaterial({
-  section, questions, answers, currentUid, onSelectQuestion, onPickChoice,
+  paperKey, section, questions, answers, currentUid, marks, onSelectQuestion, onPickChoice,
+  onMarkCreated, onMarkClick, onMarkMessage,
 }: {
+  paperKey: string;
   section: ExamSection;
   questions: ExamQuestion[];
   answers: Record<string, string>;
   currentUid: string | null;
+  marks: TextMark[];
   onSelectQuestion: (uid: string) => void;
   onPickChoice: (uid: string, key: string) => void;
+  onMarkCreated: (mark: TextMark) => void;
+  onMarkClick: (mark: TextMark) => void;
+  onMarkMessage: (msg: string) => void;
 }) {
   const passage = typeof section.content.passage === 'string' ? section.content.passage : '';
   const bank = Array.isArray(section.content.word_bank) ? section.content.word_bank : [];
@@ -37,6 +56,23 @@ function ClozeMaterial({
   for (const q of questions) if (q.q_no != null) byNo.set(q.q_no, q);
   const current = currentUid ? questions.find((q) => q.uid === currentUid) || null : null;
   const currentAnswer = current ? answers[current.uid] || '' : '';
+  const blanks = findClozeBlanks(passage);
+
+  const renderBlank = (blank: { start: number; end: number; qNo: number }) => {
+    const q = byNo.get(blank.qNo);
+    if (!q) return <span data-rs={blank.start}>{passage.slice(blank.start, blank.end)}</span>;
+    const letter = answers[q.uid] || '';
+    const cur = q.uid === currentUid;
+    return (
+      <button
+        className={'cloze-blank' + (letter ? ' answered' : '') + (cur ? ' current' : '')}
+        title={'第 ' + blank.qNo + ' 题' + (letter ? '：' + letter + ') ' + wordOf(letter) : '')}
+        onClick={() => onSelectQuestion(q.uid)}
+      >
+        {letter || '__(' + blank.qNo + ')__'}
+      </button>
+    );
+  };
 
   return (
     <>
@@ -54,38 +90,36 @@ function ClozeMaterial({
           </button>
         ))}
       </div>
-      <div className="cloze-passage">
-        {passage.split(BLANK_RE).map((part, i) => {
-          const m = BLANK_ONE_RE.exec(part);
-          if (!m) return <span key={i}>{part}</span>;
-          const qNo = Number(m[1]);
-          const q = byNo.get(qNo);
-          if (!q) return <span key={i}>{part}</span>;
-          const letter = answers[q.uid] || '';
-          const cur = q.uid === currentUid;
-          return (
-            <button
-              key={i}
-              className={'cloze-blank' + (letter ? ' answered' : '') + (cur ? ' current' : '')}
-              title={'第 ' + qNo + ' 题' + (letter ? '：' + letter + ') ' + wordOf(letter) : '')}
-              onClick={() => onSelectQuestion(q.uid)}
-            >
-              {letter || '__(' + qNo + ')__'}
-            </button>
-          );
-        })}
-      </div>
+      <MarkableText
+        raw={passage}
+        className="cloze-passage"
+        paperKey={paperKey}
+        section={section.section}
+        passageIndex={0}
+        marks={marksFor(marks, section.section, 0)}
+        blanks={blanks}
+        renderBlank={renderBlank}
+        onCreated={onMarkCreated}
+        onMarkClick={onMarkClick}
+        onMessage={onMarkMessage}
+      />
+      <div className="hint-line mark-hint">选中 passage 里的文字可标记为生词（跨挖空的选择暂不支持）。</div>
     </>
   );
 }
 
 function MatchingMaterial({
-  section, answers, currentUid, questions,
+  paperKey, section, answers, currentUid, questions, marks, onMarkCreated, onMarkClick, onMarkMessage,
 }: {
+  paperKey: string;
   section: ExamSection;
   answers: Record<string, string>;
   currentUid: string | null;
   questions: ExamQuestion[];
+  marks: TextMark[];
+  onMarkCreated: (mark: TextMark) => void;
+  onMarkClick: (mark: TextMark) => void;
+  onMarkMessage: (msg: string) => void;
 }) {
   const title = typeof section.content.title === 'string' ? section.content.title : '';
   const paragraphs = Array.isArray(section.content.paragraphs) ? section.content.paragraphs : [];
@@ -95,29 +129,70 @@ function MatchingMaterial({
     <>
       {title ? <h4 className="material-title">{title}</h4> : null}
       <div className="para-list">
-        {paragraphs.map((p) => (
+        {paragraphs.map((p, i) => (
           <div key={p.label} className={'para-row' + (picked === p.label ? ' picked' : '')}>
             <span className="para-label">{p.label}</span>
-            <span className="para-text">{p.text}</span>
+            <MarkableText
+              raw={p.text}
+              className="para-text"
+              paperKey={paperKey}
+              section={section.section}
+              passageIndex={i}
+              marks={marksFor(marks, section.section, i)}
+              onCreated={onMarkCreated}
+              onMarkClick={onMarkClick}
+              onMessage={onMarkMessage}
+            />
           </div>
         ))}
       </div>
+      <div className="hint-line mark-hint">选中段落文字可标记为生词（每个段落独立锚定偏移）。</div>
     </>
   );
 }
 
-function ReadingMaterial({ section }: { section: ExamSection }) {
+function ReadingMaterial({
+  paperKey, section, marks, onMarkCreated, onMarkClick, onMarkMessage,
+}: {
+  paperKey: string;
+  section: ExamSection;
+  marks: TextMark[];
+  onMarkCreated: (mark: TextMark) => void;
+  onMarkClick: (mark: TextMark) => void;
+  onMarkMessage: (msg: string) => void;
+}) {
   const p1 = typeof section.content.passage === 'string' ? section.content.passage : '';
   const p2 = typeof section.content.passage2 === 'string' ? section.content.passage2 : '';
   return (
     <>
-      <div className="pre reading-passage">{p1}</div>
+      <MarkableText
+        raw={p1}
+        className="pre reading-passage"
+        paperKey={paperKey}
+        section={section.section}
+        passageIndex={0}
+        marks={marksFor(marks, section.section, 0)}
+        onCreated={onMarkCreated}
+        onMarkClick={onMarkClick}
+        onMessage={onMarkMessage}
+      />
       {p2 ? (
         <>
           <h4 className="material-title">Passage 2</h4>
-          <div className="pre reading-passage">{p2}</div>
+          <MarkableText
+            raw={p2}
+            className="pre reading-passage"
+            paperKey={paperKey}
+            section={section.section}
+            passageIndex={1}
+            marks={marksFor(marks, section.section, 1)}
+            onCreated={onMarkCreated}
+            onMarkClick={onMarkClick}
+            onMessage={onMarkMessage}
+          />
         </>
       ) : null}
+      <div className="hint-line mark-hint">选中 passage 里的文字可标记为生词；已标记的词显示为高亮。</div>
     </>
   );
 }
@@ -174,31 +249,65 @@ function PromptMaterial({ section }: { section: ExamSection }) {
 }
 
 export default function PracticeMaterial({
-  paper, section, sections, questions, answers, currentUid, audioUrl, onSelectQuestion, onPickChoice,
+  paper, section, sections, questions, answers, currentUid, audioUrl, marks, onSelectQuestion, onPickChoice,
+  onMarkCreated, onMarkClick, onMarkMessage,
 }: Props) {
   const sec = section;
+  const ctx: MarkCtx = {
+    paperKey: paper.paper_key,
+    marks,
+    onMarkCreated,
+    onMarkClick,
+    onMarkMessage,
+  };
   let body: JSX.Element;
   if (!sec) {
     body = <div className="wempty">本卷没有可显示的材料</div>;
   } else if (sec.section === 'cloze') {
     body = (
       <ClozeMaterial
+        paperKey={ctx.paperKey}
         section={sec}
         questions={questions}
         answers={answers}
         currentUid={currentUid}
+        marks={marks}
         onSelectQuestion={onSelectQuestion}
         onPickChoice={onPickChoice}
+        onMarkCreated={onMarkCreated}
+        onMarkClick={onMarkClick}
+        onMarkMessage={onMarkMessage}
       />
     );
   } else if (sec.section === 'matching') {
-    body = <MatchingMaterial section={sec} answers={answers} currentUid={currentUid} questions={questions} />;
+    body = (
+      <MatchingMaterial
+        paperKey={ctx.paperKey}
+        section={sec}
+        answers={answers}
+        currentUid={currentUid}
+        questions={questions}
+        marks={marks}
+        onMarkCreated={onMarkCreated}
+        onMarkClick={onMarkClick}
+        onMarkMessage={onMarkMessage}
+      />
+    );
   } else if (sec.section === 'listening') {
     body = <ListeningMaterial paper={paper} section={sec} audioUrl={audioUrl} />;
   } else if (sec.section === 'writing' || sec.section === 'translation') {
     body = <PromptMaterial section={sec} />;
   } else {
-    body = <ReadingMaterial section={sec} />;
+    body = (
+      <ReadingMaterial
+        paperKey={ctx.paperKey}
+        section={sec}
+        marks={marks}
+        onMarkCreated={onMarkCreated}
+        onMarkClick={onMarkClick}
+        onMarkMessage={onMarkMessage}
+      />
+    );
   }
 
   return (
@@ -207,6 +316,9 @@ export default function PracticeMaterial({
         <b>材料</b>
         <span className="pane-sub">{sectionZh(sec ? sec.section : '')}</span>
         <span className="pane-sub">本卷 {sections.length} 个题型</span>
+        {sec && sec.section !== 'listening' && sec.section !== 'writing' && sec.section !== 'translation' ? (
+          <span className="pane-sub mark-hint" data-testid="mark-hint">可划词生词</span>
+        ) : null}
       </div>
       {sec && sec.directions ? (
         <details className="material-details">

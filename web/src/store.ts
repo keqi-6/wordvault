@@ -4,11 +4,17 @@ import { api, BackendDownError, errText } from './api';
 import type { ClusterInfo, LayoutInfo, LayoutMeta, Major, Star, Stats, WordDetail } from './types';
 import type { DisplayMode } from './three/starfield';
 
-export type View = 'sky' | 'review' | 'stats' | 'assessment' | 'practice';
+export type View = 'sky' | 'review' | 'stats' | 'assessment' | 'practice' | 'wrongbook';
 export type LayerKey = 'semantic' | 'morphology' | 'scenario';
 export type Layers = Record<LayerKey, boolean>;
 /** 0 全景 / 1 大区 / 2 子类（可见单词星） */
 export type Level = 0 | 1 | 2;
+
+/** 进入刷题的入口参数：从错题本打开指定会话时记录返回目标 */
+export interface PracticeEntry {
+  sessionId: number | null;
+  backTo: 'sky' | 'wrongbook';
+}
 
 export interface CamState {
   theta: number;
@@ -128,6 +134,8 @@ interface WVState {
 
   focus: FocusRequest | null;
   view: View;
+  /** 刷题入口参数（从错题本进入时带 initialSessionId 与返回目标） */
+  practiceEntry: PracticeEntry | null;
   toast: string | null;
 
   init: () => Promise<void>;
@@ -137,6 +145,10 @@ interface WVState {
   /** 当前星相下"能看到单词"的层级（depth=2 是 2，depth=1 是 1） */
   wordLevel: () => Level;
   setView: (v: View) => void;
+  /** 进入刷题：不传 sessionId 即普通试卷库入口；传则直接打开该会话（错题本重做） */
+  enterPractice: (sessionId?: number | null, backTo?: 'sky' | 'wrongbook') => void;
+  /** 退出刷题：回到练习入口记录的视图（错题本或星空） */
+  closePractice: () => void;
   setToast: (t: string | null) => void;
   select: (lemma: string | null, fly?: boolean) => void;
   setHover: (lemma: string | null) => void;
@@ -200,6 +212,7 @@ export const useWV = create<WVState>((set, get) => ({
 
   focus: null,
   view: 'sky',
+  practiceEntry: null,
   toast: null,
 
   init: async () => {
@@ -275,6 +288,21 @@ export const useWV = create<WVState>((set, get) => ({
   },
 
   setView: (v) => set({ view: v }),
+
+  enterPractice: (sessionId, backTo) => {
+    set({
+      view: 'practice',
+      practiceEntry: { sessionId: sessionId == null ? null : sessionId, backTo: backTo || 'sky' },
+    });
+  },
+
+  closePractice: () => {
+    const entry = get().practiceEntry;
+    set({ view: entry && entry.backTo === 'wrongbook' ? 'wrongbook' : 'sky', practiceEntry: null });
+    // 交卷会改 due/错题等，回到星空/错题本前刷新一次统计（错题本自己在挂载时重新拉数）
+    void get().loadStats();
+  },
+
   setToast: (t) => set({ toast: t }),
 
   select: (lemma, fly) => {

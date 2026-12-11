@@ -7,6 +7,7 @@ import LayoutSwitcher from './LayoutSwitcher';
 export default function TopBar() {
   const view = useWV((s) => s.view);
   const setView = useWV((s) => s.setView);
+  const enterPractice = useWV((s) => s.enterPractice);
   const due = useWV((s) => s.dueCount);
   const backend = useWV((s) => s.backend);
   const reloadAll = useWV((s) => s.reloadAll);
@@ -65,8 +66,16 @@ export default function TopBar() {
         <button className={'btn' + (view === 'review' ? ' active' : '')} data-view="review" onClick={() => setView('review')}>
           复习
         </button>
-        <button className={'btn' + (view === 'practice' ? ' active' : '')} data-view="practice" onClick={() => setView('practice')}>
+        <button className={'btn' + (view === 'practice' ? ' active' : '')} data-view="practice" onClick={() => enterPractice()}>
           刷题
+        </button>
+        <button
+          className={'btn' + (view === 'wrongbook' ? ' active' : '')}
+          data-view="wrongbook"
+          onClick={() => setView('wrongbook')}
+          title="错题本 / 划词生词本 / 学习数据备份"
+        >
+          错题本
         </button>
         <button className={'btn' + (view === 'stats' ? ' active' : '')} data-view="stats" onClick={() => setView('stats')}>
           统计

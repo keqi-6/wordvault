@@ -8,7 +8,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, errText, HttpError } from '../api';
 import { useWV } from '../store';
 import type {
-  ExamPaper, PracticeHistoryItem, PracticeResult, PracticeSessionView, RevealData,
+  ExamPaper, PracticeHistoryItem, PracticeResult, PracticeSessionView, RevealData, TextMark,
 } from '../types';
 import PaperLibrary from './practice/PaperLibrary';
 import PracticeMaterial from './practice/PracticeMaterial';
@@ -16,7 +16,7 @@ import PracticeQuestions from './practice/PracticeQuestions';
 import ResultView from './practice/ResultView';
 import { fmtClock, paperTitle, sectionZh } from './practice/shared';
 
-type Phase = 'library' | 'session' | 'result' | 'error';
+type Phase = 'loading' | 'library' | 'session' | 'result' | 'error';
 type SaveState = 'idle' | 'dirty' | 'saving' | 'saved' | 'conflict' | 'error';
 
 const isAnswered = (v: string | undefined): boolean => !!(v && v.trim() !== '');
@@ -26,11 +26,19 @@ const revealedMap = (uids: string[] | undefined): Record<string, boolean> => {
   return out;
 };
 
-export default function PracticeView({ onClose }: { onClose: () => void }) {
+interface Props {
+  onClose: () => void;
+  /** 从错题本重做进入时，直接打开该会话（GET /api/practice/sessions/:id） */
+  initialSessionId?: number | null;
+  /** 由错题本打开：返回按钮回错题本（交卷后也回错题本刷新「已掌握」） */
+  fromWrongBook?: boolean;
+}
+
+export default function PracticeView({ onClose, initialSessionId = null, fromWrongBook = false }: Props) {
   const setToast = useWV((s) => s.setToast);
   const loadStats = useWV((s) => s.loadStats);
 
-  const [phase, setPhase] = useState<Phase>('library');
+  const [phase, setPhase] = useState<Phase>(initialSessionId != null ? 'loading' : 'library');
   const [fatal, setFatal] = useState('');
 
   // 试卷库 + 历史
@@ -59,6 +67,8 @@ export default function PracticeView({ onClose }: { onClose: () => void }) {
   const [submitError, setSubmitError] = useState('');
   const [result, setResult] = useState<PracticeResult | null>(null);
   const [retrying, setRetrying] = useState(false);
+  /** 本卷划词（M3）：进入会话时从 GET /api/marks 拉取并按 paper_key 过滤 */
+  const [marks, setMarks] = useState<TextMark[]>([]);
 
   // 自动保存需要用 ref 拿到「最新值」，避免 800ms 防抖闭包读到旧答案
   const sidRef = useRef<number | null>(null);
@@ -112,9 +122,20 @@ export default function PracticeView({ onClose }: { onClose: () => void }) {
     void loadHistory();
   }, [loadHistory]);
 
+  /** 拉取划词列表，只保留本卷（GET /api/marks 不支持按卷过滤，返回最多 500 条） */
+  const loadMarks = useCallback(async (paperKey: string) => {
+    try {
+      const r = await api.marksList(500);
+      setMarks((r.marks || []).filter((m) => m.paper_key === paperKey));
+    } catch {
+      // 划词是增强功能：失败不阻塞刷题，只清空高亮
+      setMarks([]);
+    }
+  }, []);
+
   useEffect(() => {
-    void loadLibrary();
-  }, [loadLibrary]);
+    if (initialSessionId == null) void loadLibrary();
+  }, [loadLibrary, initialSessionId]);
 
   // ------------------------------------------------------------ 会话装载
   const enterView = useCallback((v: PracticeSessionView, resumedNote?: string) => {
@@ -141,8 +162,9 @@ export default function PracticeView({ onClose }: { onClose: () => void }) {
     setPhase('session');
     skipAutoSaveRef.current = true;
     noFlushRef.current = false;
+    void loadMarks(v.paper.paper_key);
     if (resumedNote) setToast(resumedNote);
-  }, [setToast]);
+  }, [loadMarks, setToast]);
 
   const startPaper = useCallback(async (paperKey: string) => {
     setStarting(paperKey);
@@ -176,6 +198,25 @@ export default function PracticeView({ onClose }: { onClose: () => void }) {
       setStarting(null);
     }
   }, [enterView]);
+
+  // 从错题本打开指定会话：不建新会话，直接 GET /api/practice/sessions/:id 进入
+  useEffect(() => {
+    if (initialSessionId == null) return;
+    void openHistory(initialSessionId);
+  }, [initialSessionId, openHistory]);
+
+  // ------------------------------------------------------------ 划词（M3）
+  const onMarkCreated = useCallback((m: TextMark) => {
+    setMarks((prev) => (prev.some((x) => x.id === m.id) ? prev : prev.concat([m])));
+  }, []);
+  const onMarkClick = useCallback((m: TextMark) => {
+    setToast(
+      '生词划词：「' + m.text + '」' +
+        (m.word_lemma ? '（词库：' + m.word_lemma + '）' : '（待收录：词库无此词）') +
+        ' · 可在「错题本 → 划词」里加入复习或删除',
+    );
+  }, [setToast]);
+  const onMarkMessage = useCallback((msg: string) => setToast(msg), [setToast]);
 
   // ------------------------------------------------------------ 自动保存 / 冲突
   const resyncFromServer = useCallback(async (msg: string) => {
@@ -389,6 +430,23 @@ export default function PracticeView({ onClose }: { onClose: () => void }) {
     }
   }, [startPaper, view]);
 
+  // 重做会话的「再练一次」：用同一个 uid scope 再建一个 wrong_redo 会话（后端不复用已交卷会话）
+  const retryRedo = useCallback(async () => {
+    if (!view) return;
+    const uids = view.questions.map((q) => q.uid);
+    if (!uids.length) return;
+    setRetrying(true);
+    try {
+      const created = await api.practiceRedo(view.paper.paper_key, uids, 'wrong_redo');
+      const v = await api.practiceSession(created.session_id);
+      enterView(v, created.resumed ? '已恢复同范围的重做会话' : '已新建重做会话（同范围）');
+    } catch (e) {
+      setToast('再练一次失败：' + errText(e));
+    } finally {
+      setRetrying(false);
+    }
+  }, [enterView, setToast, view]);
+
   // ------------------------------------------------------------ 派生数据
   const questions = view ? view.questions : [];
   const sections = view ? view.sections : [];
@@ -423,6 +481,23 @@ export default function PracticeView({ onClose }: { onClose: () => void }) {
   }, [questions]);
 
   // ------------------------------------------------------------ 渲染
+  if (phase === 'loading') {
+    return (
+      <div className="overlay" data-testid="practice-loading">
+        <div className="panel review-panel">
+          <div className="panel-body">
+            <div className="loading-line">正在打开错题重做会话 #{initialSessionId} …</div>
+            <div className="row">
+              <button className="btn" onClick={onClose}>
+                {fromWrongBook ? '返回错题本' : '返回星空'}
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   if (phase === 'library') {
     return (
       <PaperLibrary
@@ -458,7 +533,9 @@ export default function PracticeView({ onClose }: { onClose: () => void }) {
               <b>{fatal || '无法进入练习'}</b>
               <p>刷题需要后端、用户库（practice_* 迁移）与题库 data/exam.db 都就绪。</p>
               <div className="row">
-                <button className="btn" onClick={() => setPhase('library')}>返回试卷库</button>
+                <button className="btn" onClick={() => { setPhase('library'); if (!papers) void loadLibrary(); }}>
+                  返回试卷库
+                </button>
                 <button className="btn primary" onClick={() => void loadLibrary()}>重试</button>
               </div>
             </div>
@@ -474,8 +551,8 @@ export default function PracticeView({ onClose }: { onClose: () => void }) {
         view={view}
         result={result}
         elapsedSec={view.session.elapsed_sec || seconds}
-        onRetry={() => void retryPaper()}
-        onLibrary={backToLibrary}
+        onRetry={() => void (view.session.mode === 'wrong' ? retryRedo() : retryPaper())}
+        onLibrary={fromWrongBook ? onClose : backToLibrary}
         onSky={onClose}
         retrying={retrying}
       />
@@ -485,11 +562,23 @@ export default function PracticeView({ onClose }: { onClose: () => void }) {
   const saveCls = 'save-state ' + saveState;
   return (
     <>
-      <div className="overlay" data-testid="practice-view" data-session-id={view.session.id}>
+      <div
+        className="overlay"
+        data-testid="practice-view"
+        data-session-id={view.session.id}
+        data-session-mode={view.session.mode}
+        data-from-wrongbook={fromWrongBook ? '1' : '0'}
+      >
         <div className="panel practice-panel session-panel">
           <div className="panel-head practice-head">
             <div className="ph-left">
-              <button className="btn btn-sm" onClick={backToLibrary}>← 试卷库</button>
+              <button
+                className="btn btn-sm"
+                data-testid="practice-back"
+                onClick={fromWrongBook ? onClose : backToLibrary}
+              >
+                {fromWrongBook ? '← 错题本' : '← 试卷库'}
+              </button>
               <div className="ph-title">
                 <b>{paperTitle(view.paper)}</b>
                 <span className="panel-sub">
@@ -544,8 +633,12 @@ export default function PracticeView({ onClose }: { onClose: () => void }) {
               answers={answers}
               currentUid={currentUid}
               audioUrl={api.examAudioUrl(view.paper.paper_key)}
+              marks={marks}
               onSelectQuestion={(uid) => setCurrentUid(uid)}
               onPickChoice={onAnswer}
+              onMarkCreated={onMarkCreated}
+              onMarkClick={onMarkClick}
+              onMarkMessage={onMarkMessage}
             />
             <PracticeQuestions
               section={activeSection}

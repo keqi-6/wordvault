@@ -1,8 +1,8 @@
 // 词穹 WordVault —— 接口封装。失败一律抛错，由调用方渲染「后端未启动」等提示，绝不返回假数据。
 import type {
-  AssessmentData, ExamPaper, ExamQuestion, ExamSection, GraphData, Health, LayoutInfo, PracticeHistoryItem,
-  PracticeResult, PracticeSessionCreate, PracticeSessionView, RevealData, ReviewQueue, ReviewResult, SearchResult,
-  SkyData, Stats, WordDetail,
+  AssessmentData, BackupData, ExamPaper, ExamQuestion, ExamSection, GraphData, Health, ImportResult, LayoutInfo,
+  MarksResponse, PracticeHistoryItem, PracticeResult, PracticeSessionCreate, PracticeSessionView, RedoSessionCreate,
+  RevealData, ReviewQueue, ReviewResult, SearchResult, SkyData, Stats, TextMark, WordDetail, WrongBookResponse,
 } from './types';
 
 export const API_BASE = '/api';
@@ -125,6 +125,52 @@ export const api = {
     req<{ history: PracticeHistoryItem[]; items: PracticeHistoryItem[]; count: number }>(
       '/practice/history?limit=' + limit,
     ),
+
+  // -------------------------------------------------------------- M3 错题本 / 划词 / 备份
+  /** GET /api/practice/wrong：错题本（only_unresolved=1 只看未掌握） */
+  practiceWrong: (onlyUnresolved = true) =>
+    req<WrongBookResponse>('/practice/wrong' + (onlyUnresolved ? '?only_unresolved=1' : '')),
+  /** POST /api/practice/redo：按 paper_key + uids 建重做会话（同 scope 未交卷会复用） */
+  practiceRedo: (paperKey: string, uids: string[], mode: 'wrong' | 'wrong_redo' = 'wrong') =>
+    req<RedoSessionCreate>('/practice/redo', {
+      method: 'POST',
+      body: JSON.stringify({ paper_key: paperKey, uids, mode }),
+    }),
+  /** GET /api/marks：划词生词本（按 created_at 倒序，最多 500 条） */
+  marksList: (limit = 500) => req<MarksResponse>('/marks?limit=' + limit),
+  /** POST /api/marks：划词落库（text 必须与 [start,end) 等长） */
+  markCreate: (body: {
+    paper_key: string;
+    section: string;
+    passage_index?: number | null;
+    start_offset: number;
+    end_offset: number;
+    text: string;
+  }) => req<{ mark: TextMark; deduped: boolean; created: boolean }>('/marks', {
+    method: 'POST',
+    body: JSON.stringify(body),
+  }),
+  markDelete: (id: number) => req<{ ok: boolean; id: number }>('/marks/' + id, { method: 'DELETE' }),
+  /** POST /api/marks/:id/add-to-review：只把命中词的 due_at 置 now（不改 level/strength） */
+  markAddToReview: (id: number) =>
+    req<{ ok: boolean; mark_id: number; word_id: number; due_at: string }>('/marks/' + id + '/add-to-review', {
+      method: 'POST',
+      body: '{}',
+    }),
+  /** POST /api/review/add：通用「加入复习」，只改 due_at */
+  reviewAdd: (wordIds: number[]) =>
+    req<{ ok: boolean; due_at: string; added: number; skipped: number; missing: number }>('/review/add', {
+      method: 'POST',
+      body: JSON.stringify({ word_ids: wordIds }),
+    }),
+  /** GET /api/export/backup：个人学习记录（不含词库/题库） */
+  exportBackup: () => req<BackupData>('/export/backup'),
+  /** POST /api/import/backup {data, mode}：merge=按 upsert 合并，replace=先安全导出再整体替换 */
+  importBackup: (data: unknown, mode: 'merge' | 'replace') =>
+    req<ImportResult>('/import/backup', {
+      method: 'POST',
+      body: JSON.stringify({ data, mode }),
+    }),
 };
 
 export function errText(err: unknown): string {

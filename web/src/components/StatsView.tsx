@@ -3,6 +3,7 @@ import { useEffect } from 'react';
 import { api } from '../api';
 import { errZh, fmtPct } from '../lib/format';
 import { useWV } from '../store';
+import BackupPanel from './wrongbook/BackupPanel';
 
 function Card({ label, value, sub }: { label: string; value: string; sub?: string }) {
   return (
@@ -69,6 +70,13 @@ export default function StatsView({ onClose }: { onClose: () => void }) {
                 <Card label="复习次数" value={String(stats.reviews)} sub={'正确 ' + stats.correct} />
                 <Card label="正确率" value={fmtPct(stats.accuracy)} sub={stats.reviews ? stats.correct + '/' + stats.reviews : '暂无记录'} />
               </div>
+
+              <h4 className="stats-h" style={{ marginTop: 14 }}>学习数据备份 / 恢复</h4>
+              <p className="bk-desc">
+                导出为 JSON（六张用户表，不含词库/题库），或从备份文件恢复（合并 / 覆盖，覆盖前自动安全备份）。
+                与顶栏「错题本 → 备份」是同一套面板。
+              </p>
+              <BackupPanel compact />
 
               <h4 className="stats-h">错误类型分布</h4>
               {stats.byError.length === 0 ? (
