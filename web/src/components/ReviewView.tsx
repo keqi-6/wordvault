@@ -6,12 +6,19 @@ import { api, errText } from '../api';
 import { errZh, itemZh } from '../lib/format';
 import { speak } from '../lib/speech';
 import { useWV } from '../store';
-import type { QuizItem, QueueWord, ReviewQueue } from '../types';
+import type { QuizItem, QueueWord, ReviewHint, ReviewQueue } from '../types';
 
 // 后端已按「错误类型补救优先 + level 基础池」排好题序，前端只取前 3 题，不再重排
 // （重排会把「上一轮拼错 → 下一轮首题拼写」的补救顺序打乱）。
 function pickItems(items: QuizItem[]): QuizItem[] {
   return items.slice(0, 3);
+}
+
+/** 关系提示的中文标签：morphology=同源，semantic 按 kind 区分近义/反义 */
+function hintLabel(h: ReviewHint): string {
+  if (h.layer === 'morphology') return '同源';
+  if (h.kind === 'antonym') return '反义';
+  return '近义';
 }
 
 interface Feedback {
@@ -38,6 +45,8 @@ interface RoundResult {
   strength: number;
   due_at: string;
   errorTypes: string[];
+  /** M4：仅本轮答错的题型有提示；全对 / 无关系时为 [] */
+  hints: ReviewHint[];
 }
 
 // api.ts 不在本次允许修改的文件内：这里直接调 /api/review/round，错误处理与 api.ts 的 req 一致。
@@ -152,6 +161,8 @@ export default function ReviewView({ onClose }: { onClose: () => void }) {
         setRoundResult(r);
         // 即时把新强度写回星空；同时更新本地队列里的这个词，供后续展示
         useWV.getState().patchStrength(target.id, r.strength, r.levelAfter);
+        // M4：due 也一起回写星空（不重新拉整图），这样「到期」标记在复习后马上准确
+        if (r.due_at) useWV.getState().patchDue(target.id, r.due_at);
         setQueue((q) =>
           q ? { ...q, words: q.words.map((x, i) => (i === wi ? { ...x, strength: r.strength, level: r.levelAfter } : x)) } : q,
         );
@@ -234,6 +245,23 @@ export default function ReviewView({ onClose }: { onClose: () => void }) {
   const progress = totalQ ? ((wi + (feedback ? 1 : 0)) / totalQ) * 100 : 0;
   const shownStrength = roundResult ? roundResult.strength : word ? word.strength : 0;
   const shownLevel = roundResult ? roundResult.levelAfter : word ? word.level : 0;
+
+  // ---- M4 解析与关系提示 ----
+  // 解析：每个 item 自带 explanation（服务端动态生成；无 morphemes/relations 时为空串）。
+  // 关系提示：优先用 round 响应的 hints（只在本轮有错题时给出，带 error_type）；
+  // 本轮还没结算时，先用该 item 自带的 relations 预览（同一套服务端数据，不编造）。
+  const explanation = item && item.explanation ? item.explanation.trim() : '';
+  const roundHints: ReviewHint[] = feedback && !feedback.correct && roundResult ? roundResult.hints || [] : [];
+  const itemHints: ReviewHint[] = feedback && !feedback.correct && !roundHints.length && item && item.relations ? item.relations : [];
+  const hints = roundHints.length ? roundHints : itemHints;
+  const hintsFromRound = roundHints.length > 0;
+  // 点关系提示 → 回星空并定位到该词（复用 store.select 的统一入口；目标词不在布局里时由 store 给提示）
+  const openHint = useCallback((lemma: string) => {
+    const st = useWV.getState();
+    st.setView('sky');
+    st.setToast('已在星空定位关系词「' + lemma + '」');
+    st.select(lemma, true);
+  }, []);
 
   return (
     <div className="overlay">
@@ -383,6 +411,40 @@ export default function ReviewView({ onClose }: { onClose: () => void }) {
                   <div className="verdict-example">
                     <div className="ex-en">{word.examples[0].en}</div>
                     {word.examples[0].zh ? <div className="ex-zh">{word.examples[0].zh}</div> : null}
+                  </div>
+                ) : null}
+                {/* M4：解析（服务端动态生成；无数据时明确写「暂无解析」，不编造） */}
+                <div className="review-explain" data-testid="review-explanation" data-has-explanation={explanation ? '1' : '0'}>
+                  <b>解析：</b>
+                  <span className="review-explain-text">{explanation || '暂无解析'}</span>
+                </div>
+                {hints.length ? (
+                  <div
+                    className="review-hints"
+                    data-testid="review-hints"
+                    data-source={hintsFromRound ? 'round' : 'item'}
+                    data-count={hints.length}
+                  >
+                    <b>关系提示：</b>
+                    <div className="chips">
+                      {hints.map((h, i) => (
+                        <button
+                          key={h.layer + h.lemma + i}
+                          className={'chip rel ' + h.layer + ' ' + h.kind}
+                          data-testid="review-hint-chip"
+                          data-layer={h.layer}
+                          title={
+                            hintLabel(h) + ' ' + h.lemma + '（' + h.translation + '）' +
+                            (h.error_type ? ' · 对应错题类型 ' + errZh(h.error_type) : '') +
+                            ' · 点击在星空定位'
+                          }
+                          onClick={() => openHint(h.lemma)}
+                        >
+                          <span className="chip-lemma">{hintLabel(h)} {h.lemma}</span>
+                          <span className="chip-zh">{h.translation}</span>
+                        </button>
+                      ))}
+                    </div>
                   </div>
                 ) : null}
                 {isLast ? (

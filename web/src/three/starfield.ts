@@ -261,6 +261,8 @@ export interface StarBuffers {
   spike: Float32Array;
   /** 1 = 画独立星点，0 = 被抽稀（只留辉光） */
   keepArr: Float32Array;
+  /** M4 标记模式：1 = 该星是本轮要标记的目标（到期/错词），只影响渲染，不改 strength 数据 */
+  mark: Float32Array;
 }
 
 export function makeStarBuffers(sky: SceneSky, stars: Star[], mode: DisplayMode = 'bright'): StarBuffers {
@@ -274,6 +276,7 @@ export function makeStarBuffers(sky: SceneSky, stars: Star[], mode: DisplayMode 
   const coreArr = new Float32Array(n);
   const boostArr = new Float32Array(n).fill(1);
   const spikeArr = new Float32Array(n);
+  const markArr = new Float32Array(n);
   {
     // 每团最亮的 top 0.5% → 星芒（海报星空最有辨识度的标志，但绝不能满屏都是）
     const byGroup = new Map<string, number[]>();
@@ -339,12 +342,13 @@ export function makeStarBuffers(sky: SceneSky, stars: Star[], mode: DisplayMode 
   geometry.setAttribute('aCore', new THREE.BufferAttribute(coreArr, 1));
   geometry.setAttribute('aBoost', new THREE.BufferAttribute(boostArr, 1));
   geometry.setAttribute('aSpike', new THREE.BufferAttribute(spikeArr, 1));
+  geometry.setAttribute('aMark', new THREE.BufferAttribute(markArr, 1));
   const keepArrAttr = new THREE.BufferAttribute(new Float32Array(n).fill(1), 1);
   geometry.setAttribute('aKeep', keepArrAttr);
   geometry.boundingSphere = new THREE.Sphere(new THREE.Vector3(0, 0, 0), 2);
   return {
     geometry, color, size, tone, vis, lit, cloud: cloudArr, core: coreArr,
-    boost: boostArr, spike: spikeArr, keepArr: keepArrAttr.array as Float32Array,
+    boost: boostArr, spike: spikeArr, keepArr: keepArrAttr.array as Float32Array, mark: markArr,
   };
 }
 

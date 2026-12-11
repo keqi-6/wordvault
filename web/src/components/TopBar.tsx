@@ -1,8 +1,10 @@
 import { useMemo } from 'react';
-import { useWV } from '../store';
+import { dueStarIds, useWV } from '../store';
 import SearchBox from './SearchBox';
 import LayerToggles from './LayerToggles';
 import LayoutSwitcher from './LayoutSwitcher';
+
+const MARK_LABEL: Record<string, string> = { none: '无', due: '到期', wrong: '错词' };
 
 export default function TopBar() {
   const view = useWV((s) => s.view);
@@ -16,6 +18,15 @@ export default function TopBar() {
   const displayMode = useWV((s) => s.displayMode);
   const setDisplayMode = useWV((s) => s.setDisplayMode);
   const stars = useWV((s) => s.stars);
+  // M4 星空标记：无/到期/错词（按钮循环）。到期集合按 /api/sky 的 due 字段与 now 判断，
+  // 错词集合来自错题本未解决错题的 word_id；标记只是渲染层视觉，不改 strength。
+  const markMode = useWV((s) => s.markMode);
+  const cycleMarkMode = useWV((s) => s.cycleMarkMode);
+  const wrongWordIds = useWV((s) => s.wrongWordIds);
+  const wrongOpenItems = useWV((s) => s.wrongOpenItems);
+  const dueMarkCount = useMemo(() => dueStarIds(stars).size, [stars]);
+  const wrongMarkCount = wrongWordIds.length;
+  const wrongUnmapped = useMemo(() => wrongOpenItems.filter((it) => it.word_id == null).length, [wrongOpenItems]);
   // 有记忆强度数据的词数。全新库里是 0 → 两种显示模式本来就一样，明确告诉用户不是点错了。
   const learned = useMemo(() => stars.reduce((n, s) => n + ((s.strength || 0) > 0 ? 1 : 0), 0), [stars]);
 
@@ -37,6 +48,23 @@ export default function TopBar() {
         title={'今日到期 ' + due + ' 个 · 点击进入复习'}
       >
         到期 <b>{due}</b>
+      </button>
+
+      <button
+        className={'mode-btn mark-btn' + (markMode !== 'none' ? ' on mark-' + markMode : '')}
+        data-testid="mark-toggle"
+        data-mark-mode={markMode}
+        onClick={() => cycleMarkMode()}
+        title={
+          '星空标记（只影响显示，不改变记忆强度）：点击循环 无 → 到期 → 错词\n' +
+          '到期 ' + dueMarkCount + ' 词（金色环，按 /api/sky 的 due 字段与当前时间判断）\n' +
+          '错词 ' + wrongMarkCount + ' 词（玫红环；错题里 ' + wrongUnmapped + ' 道没有词形映射，只覆盖 cloze 答案词）'
+        }
+      >
+        <span className="mark-label">标记：{MARK_LABEL[markMode] || '无'}</span>
+        <span className="mark-counts">
+          到期 <b data-testid="mark-due-count">{dueMarkCount}</b> · 错词 <b data-testid="mark-wrong-count">{wrongMarkCount}</b>
+        </span>
       </button>
 
       <button

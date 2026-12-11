@@ -1,7 +1,7 @@
 // 星空主界面（分级 + 清晰版）
 // level 0 全景（10 个大区标签）→ level 1 大区（2 个子类标签）→ level 2 子类（单词星 + 单词标签）
 // → 点单词在右侧打开词条面板。星点是片元里的硬边圆，连线是屏幕空间加宽的四边形。
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { OrbitCam } from './controls';
 import {
@@ -13,7 +13,8 @@ import {
 } from './starfield';
 import type { HighlightSpec } from './starfield';
 import type { SceneSky, StarBuffers } from './starfield';
-import { runtimeRefs, useWV } from '../store';
+import { dueStarIds, runtimeRefs, useWV } from '../store';
+import type { MarkMode } from '../store';
 import { BRIGHTNESS, L0, POSTER, STYLE, THIN } from './style';
 import type { LineSegments2 } from 'three/examples/jsm/lines/LineSegments2.js';
 import type { Rel, RelLayer, Star } from '../types';
@@ -45,6 +46,12 @@ const PULL_CAP = 0.5;
 // 高亮环颜色：悬停=冷白细环，选中=品牌金常亮（两者都画在 hlPoints 里，索引 0/1）
 const HL_HOVER = new THREE.Color(0.93, 0.97, 1.0);
 const HL_SELECT = new THREE.Color(1.0, 0.82, 0.34);
+// M4 星空标记色：到期=暖金环，错词=玫红环（只作用于渲染层，不改 star.strength）
+const MARK_DUE = new THREE.Color(1.0, 0.78, 0.30);
+const MARK_WRONG = new THREE.Color(1.0, 0.42, 0.55);
+// 标记星点的固定像素尺寸（CSS px）：错词略大于到期，配合颜色区分两种集合
+const MARK_PX_DUE = 15;
+const MARK_PX_WRONG = 22;
 // 联系词的高亮环按关系层着色，和连线同色
 /** 白热核的目标色 */
 const HL_WHITE = new THREE.Color(1, 1, 1);
@@ -83,8 +90,10 @@ const STAR_VS = `
   attribute float aLit;
   attribute float aSpike;
   attribute float aKeep;
+  attribute float aMark;
   uniform float uSpike;
   uniform float uSpikePx;
+  uniform float uMarkPx;
   uniform float uDPR;
   uniform float uPx;
   uniform float uMinPx;
@@ -96,12 +105,16 @@ const STAR_VS = `
   varying float vLit;
   varying float vSpike;
   varying float vKeep;
+  varying float vMark;
   void main() {
     vColor = aColor;
     vTone = aTone;
     vVis = aVis;
     vLit = aLit;
     vSpike = aSpike * uSpike;
+    // M4 标记：目标星固定到 uMarkPx 像素（加尺寸），片元里再画一圈标记环。
+    // 只改渲染，不读取/不改写 strength —— 亮度语义仍由 aColor/aTone 决定。
+    vMark = aMark;
     vec4 mv = modelViewMatrix * vec4(position, 1.0);
     float d = max(-mv.z, 0.02);
     float att = clamp(uRefDist / d, 0.7, 1.4);
@@ -109,6 +122,7 @@ const STAR_VS = `
     // 之前倍率乘完又被 uMaxPx(2.6px) 夹掉，所以星芒根本长不出来。
     float px = clamp(aSize * uPx * att, uMinPx, uMaxPx);
     px = mix(px, uSpikePx, vSpike);
+    px = mix(px, uMarkPx, vMark);
     // aKeep 是"独立星点的可见度"（0..1）：B/C 是 0/1 取舍，D 用距离连续淡出 → 不会硬切
     vKeep = aKeep;
     gl_PointSize = px * uDPR * aKeep;
@@ -129,6 +143,7 @@ const STAR_FS = `
   varying float vLit;
   varying float vSpike;
   varying float vKeep;
+  varying float vMark;
   void main() {
     vec2 pc = gl_PointCoord - vec2(0.5);
     float d2 = dot(pc, pc);
@@ -151,6 +166,13 @@ const STAR_FS = `
       float diag2 = smoothstep(0.07, 0.0, abs(q.x + q.y - 0.5)) * smoothstep(0.5, 0.1, length(q));
       float spikes = max(max(armH, armV) * 0.98, max(diag, diag2) * 0.6);
       a = max(a, spikes * vSpike);
+    }
+    // M4 标记环：目标星外缘一圈 + 中心亮核（"加环/提亮"），环色随标记模式的金/玫红着色。
+    // 这里只叠加渲染，不读 strength；关掉标记时所有星的 a 恢复原状。
+    if (vMark > 0.5) {
+      float markRing = 1.0 - smoothstep(0.03, 0.05 + uFeather, abs(d - 0.40));
+      float markCore = (1.0 - smoothstep(0.06, 0.20, d)) * 0.9;
+      a = max(a * 0.35, max(markRing, markCore));
     }
     a *= mix(0.35, 1.0, vKeep); // 淡出时同时变淡，避免"缩到 3px 下限还亮着"的硬边
     if (a <= 0.004) discard;
@@ -334,6 +356,9 @@ interface Ctx {
   minorRadius: Record<string, number>;
   widthCss: number;
   heightCss: number;
+  /** M4 标记：当前模式与目标星数（HUD 展示用；标记本身只改渲染属性） */
+  markMode: MarkMode;
+  markCount: number;
 }
 
 // 投影用的共享向量，避免每帧/每次悬停都分配对象
@@ -373,6 +398,12 @@ export default function SkyView() {
   const layers = useWV((s) => s.layers);
   const displayMode = useWV((s) => s.displayMode);
   const focus = useWV((s) => s.focus);
+  const markMode = useWV((s) => s.markMode);
+  const wrongWordIds = useWV((s) => s.wrongWordIds);
+  const wrongOpenItems = useWV((s) => s.wrongOpenItems);
+  // 到期标记计数（与渲染层同一口径：/api/sky 每颗星的 due vs now；时间推进由用户切换/刷新触发）
+  const dueMarkCount = useMemo(() => dueStarIds(stars).size, [stars]);
+  const wrongUnmapped = useMemo(() => wrongOpenItems.filter((it) => it.word_id == null).length, [wrongOpenItems]);
 
   // ---------------------------------------------------------------- 初始化
   useEffect(() => {
@@ -418,6 +449,7 @@ export default function SkyView() {
       uSpike: { value: POSTER ? POSTER.spike : 0 },
       uSpikeSize: { value: POSTER ? POSTER.spikeSize : 0 },
       uSpikePx: { value: 13 },
+        uMarkPx: { value: MARK_PX_DUE },
         uRefDist: { value: 2.9 },
         uFeather: { value: 0.25 },
         uBright: { value: LEVEL_TUNE[0].bright },
@@ -483,6 +515,7 @@ export default function SkyView() {
       byMinor: {}, byMajor: {}, byGroup: {}, majorCount: {}, minorCount: {},
       majorCenter: {}, majorRadius: {}, majorRadius90: {}, majorCentroid: {}, minorCenter: {}, minorRadius: {}, minorRadius90: {}, minorCentroid: {}, frameRadius: 0,
       widthCss: w, heightCss: h,
+      markMode: 'none', markCount: 0,
     };
     ctxRef.current = ctx;
     // 首帧就按"可见区"（画布减去右侧面板）居中，别等到第一次 tick
@@ -697,6 +730,7 @@ export default function SkyView() {
             (Math.max(c.cam.lastUserInput(), c.heroAlignOffAt) > c.selectedAt ? 1 : 0) + '）' +
             ' · 面板 ' + Math.round(c.panelW) + 'px · 窗口 ' + Math.round(c.widthCss) + 'px · 贴图 ' + LABEL_TEX_BUILDS +
             (c.clusterScreenX >= 0 ? ' · 团心 x' + Math.round(c.clusterScreenX) + '（偏 ' + c.clusterOffPct.toFixed(1) + '%）' : '') +
+            ' · 标记 ' + (c.markMode === 'none' ? '关' : c.markMode === 'due' ? '到期 ' + c.markCount : '错词 ' + c.markCount) +
             ' · ' + fps + ' fps';
         }
       }
@@ -897,6 +931,12 @@ export default function SkyView() {
     refreshStars();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [starsVersion]);
+
+  // M4 标记模式切换 / 错词集合更新：只重算渲染属性（点径+环+色相），不重新请求整张星图
+  useEffect(() => {
+    refreshStars();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [markMode, wrongWordIds]);
 
   // 选中词必须有标签（悬停/选中的标签在 declutter 里强制显示）
   useEffect(() => {
@@ -1136,9 +1176,24 @@ export default function SkyView() {
     // 选中词的联系词：它们常常在别的星团里，必须提到全亮，否则连线画在"黑屏"上
     const relIds = new Set<number>();
     for (const item of focusedRelations()) relIds.add(item.star.id);
+    // ---- M4 标记模式（到期 / 错词）----
+    // 到期集合 = /api/sky 每颗星的 due 字段按 now 判断；错词集合 = 未解决错题的 word_id。
+    // 目标星只加渲染标记（点径 + 环 + 色相），不读取也不改写 star.strength / level；
+    // 关闭标记后所有属性会按原逻辑在下一帧重算，自动恢复原样。
+    const markModeNow = st.markMode;
+    let markSet: Set<number> | null = null;
+    if (markModeNow === 'due') markSet = dueStarIds(st.stars);
+    else if (markModeNow === 'wrong') markSet = new Set(st.wrongWordIds);
+    const markColor = markModeNow === 'wrong' ? MARK_WRONG : MARK_DUE;
+    ctx.markMode = markModeNow;
+    ctx.markCount = markSet ? markSet.size : 0;
     let toneDirty = false;
     st.stars.forEach((s, i) => {
       const cloud = !!s.groupKind && s.groupKind !== 'family';
+      const marked = markSet !== null && markSet.has(s.id);
+      sb.mark[i] = marked ? 1 : 0;
+      // 标记星不能被 L0 抽稀掉（否则"标记了却看不见"）
+      if (marked && sb.keepArr) sb.keepArr[i] = 1;
       // L0 的星点增益来自"亮度档位"（?bright=low|mid|high），其余层级保持 1.0
       const gainNow = tune.gain * (st.level === 0 ? BRIGHTNESS.gain : 1);
       tintStar(s, colorForMajor(s.group || s.major, ctx.colorTable), ctx.tmpColor, mode, gainNow);
@@ -1153,10 +1208,16 @@ export default function SkyView() {
         // 兜底星云：去饱和成灰蓝背景，别和命名家族抢注意力
         ctx.tmpColor.lerp(HL_CLOUD, 0.62);
       }
+      if (marked) {
+        // 标记只改渲染色相（到期金 / 错词玫红），保留星点本身的明暗差异：
+        // 亮度=词频/强度的语义不被替换，strength 数据完全没动。
+        ctx.tmpColor.lerp(markColor, 0.55);
+      }
       sb.color[i * 3] = ctx.tmpColor.r;
       sb.color[i * 3 + 1] = ctx.tmpColor.g;
       sb.color[i * 3 + 2] = ctx.tmpColor.b;
       sb.tone[i] = starTone(s, mode) * tune.tone;
+      if (marked) sb.tone[i] = Math.max(sb.tone[i], 0.96 * tune.tone); // 标记星提亮到接近满不透明
       let vis = 1;
       if (st.level === 0) vis = LEVEL_TUNE[0].vis;
       else if (st.level < wordsLevel) {
@@ -1229,7 +1290,7 @@ export default function SkyView() {
           keep = Math.max(0, Math.min(1, 1 - t));
         }
       }
-      if (sb.keepArr) sb.keepArr[i] = keep;
+      if (sb.keepArr) sb.keepArr[i] = marked ? 1 : keep;
       if (vis >= 0.02) visible += 1;
       if (vis >= 0.5) {
         litVisible += 1;
@@ -1254,7 +1315,7 @@ export default function SkyView() {
     (sb.geometry.getAttribute('aVis') as THREE.BufferAttribute).needsUpdate = true;
     void toneDirty;
     // 一律标记上传：条件上传曾经是"部分更新"这类 bug 的温床，属性数组只有 26k 个 float，代价可忽略
-    for (const name of ['aSize', 'aTone', 'aVis', 'aColor', 'aLit', 'aBoost', 'aKeep']) {
+    for (const name of ['aSize', 'aTone', 'aVis', 'aColor', 'aLit', 'aBoost', 'aKeep', 'aMark']) {
       const at = sb.geometry.getAttribute(name) as THREE.BufferAttribute | undefined;
       if (at) at.needsUpdate = true;
     }
@@ -1263,6 +1324,8 @@ export default function SkyView() {
     ctx.starMat.uniforms.uMinPx.value = tune.minPx;
     ctx.starMat.uniforms.uMaxPx.value = tune.maxPx;
     ctx.starMat.uniforms.uBright.value = tune.bright;
+    // M4 标记星点的固定像素尺寸：错词略大，配合金/玫红环区分两种集合
+    ctx.starMat.uniforms.uMarkPx.value = markModeNow === 'wrong' ? MARK_PX_WRONG : MARK_PX_DUE;
     // 辉光层：基准点径跟星核同级（再由 uGlowScale 放大），DPR / 参考距离同步
     ctx.glowMat.uniforms.uPx.value = tune.px;
     ctx.glowMat.uniforms.uDPR.value = ctx.renderer.getPixelRatio();
@@ -2448,6 +2511,22 @@ export default function SkyView() {
       <div className="sky-hud" ref={hudRef}>
         {loadingSky ? '正在读取星空…' : ''}
       </div>
+      {markMode !== 'none' ? (
+        <div
+          className={'sky-mark-hud mark-' + markMode}
+          data-testid="sky-mark-hud"
+          data-mark-mode={markMode}
+          data-mark-count={markMode === 'due' ? dueMarkCount : wrongWordIds.length}
+        >
+          <b>{markMode === 'due' ? '到期标记 ' + dueMarkCount + ' 词' : '错词标记 ' + wrongWordIds.length + ' 词'}</b>
+          <span>{markMode === 'due' ? '金色环 = due_at 已到（不改亮度/强度）' : '玫红环 = 未解决错题命中的词（不改亮度/强度）'}</span>
+          {markMode === 'wrong' ? (
+            <span className="sky-mark-note">
+              只覆盖能映射到词库的错题（cloze 答案词）；另有 {wrongUnmapped} 道错题无词形映射，不参与标记。
+            </span>
+          ) : null}
+        </div>
+      ) : null}
       <div className="sky-help">
         分级：星团 → 子类 → 单词 → 词条。点标签或星团逐级进入，Esc / 点空白返回上一级。
         <br />

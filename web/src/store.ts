@@ -1,7 +1,7 @@
 // 词穹 WordVault —— 全局状态（zustand）
 import { create } from 'zustand';
 import { api, BackendDownError, errText } from './api';
-import type { ClusterInfo, LayoutInfo, LayoutMeta, Major, Star, Stats, WordDetail } from './types';
+import type { ClusterInfo, LayoutInfo, LayoutMeta, Major, Star, Stats, WordDetail, WrongBookItem } from './types';
 import type { DisplayMode } from './three/starfield';
 
 export type View = 'sky' | 'review' | 'stats' | 'assessment' | 'practice' | 'wrongbook';
@@ -9,6 +9,26 @@ export type LayerKey = 'semantic' | 'morphology' | 'scenario';
 export type Layers = Record<LayerKey, boolean>;
 /** 0 全景 / 1 大区 / 2 子类（可见单词星） */
 export type Level = 0 | 1 | 2;
+
+/**
+ * M4 星空标记模式（task-10）：
+ *   none = 关（默认，亮度=记忆强度的语义完全不变）
+ *   due  = 到期词（按 /api/sky 每颗星的 due 字段与 now 比较）
+ *   wrong= 错词（来自 GET /api/practice/wrong?only_unresolved=1 的 word_id 非空错题）
+ * 标记只是渲染层视觉，不改 star.strength / level 数据，也不复用 patchStrength。
+ */
+export type MarkMode = 'none' | 'due' | 'wrong';
+
+/** 到期词集合：/api/sky 已经按词下发 due_at，前端按当前时间判断（与复习队列同一口径） */
+export function dueStarIds(stars: Star[], now = Date.now()): Set<number> {
+  const out = new Set<number>();
+  for (const s of stars) {
+    if (!s.due) continue;
+    const t = Date.parse(s.due);
+    if (Number.isFinite(t) && t <= now) out.add(s.id);
+  }
+  return out;
+}
 
 /** 进入刷题的入口参数：从错题本打开指定会话时记录返回目标 */
 export interface PracticeEntry {
@@ -127,6 +147,17 @@ interface WVState {
   layers: Layers;
   /** 显示模式：bright=全亮（默认，所有人一样亮） / strength=记忆强度 */
   displayMode: DisplayMode;
+  /** M4：星空标记模式（无 / 到期 / 错词） */
+  markMode: MarkMode;
+  /** 错词标记涉及的词 id（只取错题里有 word_id 的，去重） */
+  wrongWordIds: number[];
+  /** 错题本全部错题（词条面板「真题错题」用；含已掌握） */
+  wrongItems: WrongBookItem[];
+  /** 未解决错题（错词标记口径 + UI 说明用） */
+  wrongOpenItems: WrongBookItem[];
+  wrongLoaded: boolean;
+  wrongLoading: boolean;
+  wrongError: string;
 
   details: Record<string, WordDetail | null>;
   detailLoading: string | null;
@@ -159,6 +190,14 @@ interface WVState {
   clearScrollRestore: () => void;
   loadDetail: (lemma: string) => Promise<void>;
   patchStrength: (id: number, strength: number, level: number) => void;
+  /** M4：只改某颗星的 due_at（加入复习 / 复习结算后用，避免整张星图重新请求） */
+  patchDue: (id: number, dueAt: string) => void;
+  /** M4：设置星空标记模式；切到错词时按需刷新错题列表 */
+  setMarkMode: (m: MarkMode) => void;
+  /** M4：「标记」按钮循环：无 → 到期 → 错词 → 无 */
+  cycleMarkMode: () => void;
+  /** M4：拉取错题本（未解决集合给错词标记，全部集合给词条面板） */
+  loadWrongWords: () => Promise<void>;
   setLayer: (k: LayerKey, v: boolean) => void;
   setDisplayMode: (m: DisplayMode) => void;
   flyToStar: (star: Star, radius?: number | null) => void;
@@ -205,6 +244,13 @@ export const useWV = create<WVState>((set, get) => ({
   scrollRestore: null,
   layers: readLayers(),
   displayMode: readMode(),
+  markMode: 'none',
+  wrongWordIds: [],
+  wrongItems: [],
+  wrongOpenItems: [],
+  wrongLoaded: false,
+  wrongLoading: false,
+  wrongError: '',
 
   details: {},
   detailLoading: null,
@@ -230,6 +276,8 @@ export const useWV = create<WVState>((set, get) => ({
     }
     await get().loadSky(get().layoutKey);
     await get().loadStats();
+    // M4：错词标记与词条「真题错题」都靠这份列表；后端不可用时静默降级为 0 条
+    await get().loadWrongWords();
   },
 
   wordLevel: () => ((get().layoutMeta?.depth ?? 2) === 2 ? 2 : 1),
@@ -301,6 +349,8 @@ export const useWV = create<WVState>((set, get) => ({
     set({ view: entry && entry.backTo === 'wrongbook' ? 'wrongbook' : 'sky', practiceEntry: null });
     // 交卷会改 due/错题等，回到星空/错题本前刷新一次统计（错题本自己在挂载时重新拉数）
     void get().loadStats();
+    // M4：交卷会产生新错题/解决旧错题，错词标记集合随之更新
+    void get().loadWrongWords();
   },
 
   setToast: (t) => set({ toast: t }),
@@ -437,6 +487,70 @@ export const useWV = create<WVState>((set, get) => ({
       starByLemma: { ...get().starByLemma, [next.lemma]: next },
       starsVersion: get().starsVersion + 1,
     });
+  },
+
+  // M4：加入复习只改 due_at（蓝图 D3 红线：不碰 level/strength）。这里只更新渲染层用的 due 字段，
+  // 不重新请求 26k 星的整图。
+  patchDue: (id, dueAt) => {
+    const byId = get().starById;
+    const star = byId[id];
+    if (!star) return;
+    const next: Star = { ...star, due: dueAt };
+    const stars = get().stars.map((s) => (s.id === id ? next : s));
+    set({
+      stars,
+      starById: { ...byId, [id]: next },
+      starByLemma: { ...get().starByLemma, [next.lemma]: next },
+      starsVersion: get().starsVersion + 1,
+    });
+  },
+
+  setMarkMode: (m) => {
+    set({ markMode: m });
+    // 错词集合来自错题本：进入错词标记时刷新一次（到期集合直接用星图 due 字段，无需请求）
+    if (m === 'wrong') void get().loadWrongWords();
+  },
+
+  cycleMarkMode: () => {
+    const order: MarkMode[] = ['none', 'due', 'wrong'];
+    const i = order.indexOf(get().markMode);
+    get().setMarkMode(order[(i + 1) % order.length]);
+  },
+
+  loadWrongWords: async () => {
+    set({ wrongLoading: true, wrongError: '' });
+    try {
+      // 两次查询：only_unresolved=1 决定错词标记集合（口径与错题本一致），全部错题供词条面板展示已掌握状态
+      const [openRes, allRes] = await Promise.allSettled([api.practiceWrong(true), api.practiceWrong(false)]);
+      if (openRes.status !== 'fulfilled') throw openRes.reason;
+      const openItems = openRes.value.items || openRes.value.wrong || [];
+      const allItems = allRes.status === 'fulfilled' ? allRes.value.items || allRes.value.wrong || [] : openItems;
+      const ids: number[] = [];
+      const seen = new Set<number>();
+      for (const it of openItems) {
+        const id = it.word_id;
+        if (typeof id !== 'number' || id <= 0 || seen.has(id)) continue;
+        seen.add(id);
+        ids.push(id);
+      }
+      set({
+        wrongItems: allItems,
+        wrongOpenItems: openItems,
+        wrongWordIds: ids,
+        wrongLoaded: true,
+        wrongLoading: false,
+        wrongError: '',
+      });
+    } catch (err) {
+      set({
+        wrongItems: [],
+        wrongOpenItems: [],
+        wrongWordIds: [],
+        wrongLoaded: false,
+        wrongLoading: false,
+        wrongError: errText(err),
+      });
+    }
   },
 
   setLayer: (k, v) => {

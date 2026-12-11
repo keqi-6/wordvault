@@ -1,9 +1,11 @@
 // 词条面板：八个维度分层展示，全部数据来自 GET /api/word/:lemma
 import { useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
+import { api, errText } from '../api';
 import { speak } from '../lib/speech';
 import { errZh, firstLine, fmtDue, LINE_BREAK_RE } from '../lib/format';
 import { runtimeRefs, useWV } from '../store';
+import { sectionZh } from './practice/shared';
 import type { Rel, WordDetail } from '../types';
 
 const EXCHANGE_LABEL: Record<string, string> = {
@@ -121,7 +123,20 @@ export default function WordPanel() {
   const layoutMissing = useWV((s) => s.layoutMissing);
   const scrollRestore = useWV((s) => s.scrollRestore);
   const clearScrollRestore = useWV((s) => s.clearScrollRestore);
+  // M4：错题本列表（未解决 + 已掌握）与视图切换；「加入复习」成功后给 toast 并回写 due
+  const wrongItems = useWV((s) => s.wrongItems);
+  const wrongLoaded = useWV((s) => s.wrongLoaded);
+  const wrongError = useWV((s) => s.wrongError);
+  const loadWrongWords = useWV((s) => s.loadWrongWords);
+  const setToast = useWV((s) => s.setToast);
+  const setView = useWV((s) => s.setView);
+  const [adding, setAdding] = useState(false);
   const bodyRef = useRef<HTMLDivElement | null>(null);
+
+  // 词条面板第一次打开时补拉错题（init 已拉过；后端暂时不可用时这里再试一次）
+  useEffect(() => {
+    if (selected && !wrongLoaded) void loadWrongWords();
+  }, [selected, wrongLoaded, loadWrongWords]);
 
   // 把面板滚动读/写注册给 store（浏览历史回退要还原滚动位置）
   useEffect(() => {
@@ -152,6 +167,35 @@ export default function WordPanel() {
   const rel = detail ? detail.relations : null;
   const relTotal = rel ? rel.semantic.length + rel.morphology.length + rel.scenario.length : 0;
 
+  // M4：该词在真题里的错题（wrong_book.word_id ⇒ 当前词）；后端只在 cloze 答案词上自动映射
+  const wrongForWord = detail
+    ? wrongItems
+        .filter((it) => it.word_id === detail.word.id)
+        .slice()
+        .sort((a, b) => String(b.last_wrong_at || '').localeCompare(String(a.last_wrong_at || '')))
+    : [];
+  const wrongUnresolved = wrongForWord.filter((it) => !it.resolved).length;
+
+  // 「加入复习」：POST /api/review/add 只把 due_at 置 now，不碰 level/strength（蓝图 D3 红线）
+  const addToReview = async () => {
+    if (!detail || adding) return;
+    setAdding(true);
+    try {
+      const r = await api.reviewAdd([detail.word.id]);
+      if (r.added > 0) {
+        setToast('已加入复习（due=now）');
+        useWV.getState().patchDue(detail.word.id, r.due_at);
+        void useWV.getState().loadStats();
+      } else {
+        setToast('加入复习失败：该词没有复习状态记录（missing=' + r.missing + '）');
+      }
+    } catch (e) {
+      setToast('加入复习失败：' + errText(e));
+    } finally {
+      setAdding(false);
+    }
+  };
+
   return (
     <aside className="wordpanel">
       <div className="wp-head">
@@ -173,6 +217,15 @@ export default function WordPanel() {
           </button>
           <button className="btn btn-sm" onClick={() => speak(selected, 0.6)} title="慢速朗读">
             慢速
+          </button>
+          <button
+            className="btn btn-sm"
+            data-testid="word-add-review"
+            disabled={adding}
+            onClick={() => void addToReview()}
+            title="POST /api/review/add：只把 due_at 置为现在，不改 level/strength"
+          >
+            {adding ? '加入中…' : '＋ 加入复习'}
           </button>
           <button className="btn btn-sm" onClick={() => select(null)} title="关闭">
             ✕
@@ -299,6 +352,49 @@ export default function WordPanel() {
               </div>
             ) : (
               <Empty text="尚无复习记录" />
+            )}
+          </Section>
+
+          <Section
+            title="真题错题"
+            hint={wrongForWord.length > 0 ? wrongForWord.length + ' 道 · 未解决 ' + wrongUnresolved : '暂无'}
+          >
+            {wrongForWord.length === 0 ? (
+              wrongLoaded ? (
+                <Empty text="该词暂无真题错题记录（错题只会自动映射到 cloze 答案词；其它题型可在真题材料里划词后加入复习）" />
+              ) : (
+                <div className="wempty">
+                  <div>错题本数据未加载{wrongError ? '：' + wrongError : ''}</div>
+                  <button className="btn btn-xs" onClick={() => void loadWrongWords()}>重试</button>
+                </div>
+              )
+            ) : (
+              <>
+                <ul className="wrong-mini">
+                  {wrongForWord.map((it) => (
+                    <li key={it.uid}>
+                      <button
+                        className={'wrong-mini-row' + (it.resolved ? ' resolved' : '')}
+                        data-testid="word-wrong-item"
+                        data-uid={it.uid}
+                        data-resolved={it.resolved ? '1' : '0'}
+                        title="点击到错题本查看这道真题"
+                        onClick={() => setView('wrongbook')}
+                      >
+                        <span className="wm-paper">{it.paper_key}</span>
+                        <span className="wm-sec">{sectionZh(it.section)}</span>
+                        <span className="wm-no">#{it.q_no ?? '?'}</span>
+                        <span className="wm-cnt">错 {it.wrong_count} 次</span>
+                        <span className={'badge ' + (it.resolved ? 'ok' : 'warn')}>{it.resolved ? '已掌握' : '未解决'}</span>
+                        <span className="wm-go">去错题本 ›</span>
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+                <div className="wrong-mini-note">
+                  错题只覆盖能映射到词库的题（当前数据里只有 cloze 答案词有 word_id）；点击任意一行到错题本查看题面并重做。
+                </div>
+              </>
             )}
           </Section>
 

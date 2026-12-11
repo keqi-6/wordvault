@@ -246,6 +246,21 @@ export type ItemType =
   | 'collocation'
   | 'context';
 
+/**
+ * M4：复习题的关系提示词条（server/src/explain.js）。
+ * - GET /api/review/queue 的 item.relations 是「该词的关系」（morphology 优先、semantic 次之）；
+ * - POST /api/review/round 的 hints 是同结构 + error_type（标明这条提示对应本轮哪类错题）。
+ * 只有 morphology / semantic 两层，不含 scenario（搭配留给星空）。
+ */
+export interface ReviewHint {
+  lemma: string;
+  layer: 'morphology' | 'semantic' | (string & {});
+  kind: string;
+  translation: string;
+  /** 仅 round 响应的 hints 带：本轮答错题型的错误类型 */
+  error_type?: string;
+}
+
 export interface QuizItem {
   item_type: ItemType | string;
   prompt: string;
@@ -253,6 +268,10 @@ export interface QuizItem {
   answer: string;
   source: string | null;
   source_ref: string | null;
+  /** M4：服务端即时生成的解析（无 morphemes/relations 数据时为空串，不编造） */
+  explanation?: string;
+  /** M4：可选的关系提示（无关系时不附该字段） */
+  relations?: ReviewHint[];
 }
 
 export interface QueueWord {
