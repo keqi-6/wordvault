@@ -1,33 +1,68 @@
-// 复习闭环：一批 20 词，逐词 2-3 题（词义 → 拼写 → 搭配），每题回写 strength 并即时更新星空亮度。
+// 复习闭环：一批 20 词，每个词 2-3 题（题序由后端按「错误类型补救 + level 基础池」决定）。
+// 同一个词的 2-3 题全部答完后只调用一次 POST /api/review/round 结算：一轮最多升/降一级。
+// 旧实现是逐题 POST /api/review/submit，同一词 3 题全对会连升 3 级（L0→L3），已废弃该路径。
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, errText } from '../api';
-import { itemZh } from '../lib/format';
+import { errZh, itemZh } from '../lib/format';
 import { speak } from '../lib/speech';
 import { useWV } from '../store';
-import type { QuizItem, ReviewQueue } from '../types';
+import type { QuizItem, QueueWord, ReviewQueue } from '../types';
 
-const ORDER: Record<string, number> = {
-  meaning_en2zh: 0,
-  meaning_zh2en: 1,
-  context: 2,
-  listening: 3,
-  spelling: 4,
-  collocation: 5,
-};
-
+// 后端已按「错误类型补救优先 + level 基础池」排好题序，前端只取前 3 题，不再重排
+// （重排会把「上一轮拼错 → 下一轮首题拼写」的补救顺序打乱）。
 function pickItems(items: QuizItem[]): QuizItem[] {
-  return items
-    .slice()
-    .sort((a, b) => (ORDER[a.item_type] ?? 9) - (ORDER[b.item_type] ?? 9))
-    .slice(0, 3);
+  return items.slice(0, 3);
 }
 
 interface Feedback {
   correct: boolean;
   answer: string;
-  errorType: string;
+}
+
+interface RoundAnswer {
+  item_type: string;
+  correct: boolean;
+  hinted: boolean;
+  elapsed_ms: number;
+}
+
+interface RoundResult {
+  ok: boolean;
+  word_id: number;
+  levelBefore: number;
+  levelAfter: number;
+  correctCount: number;
+  total: number;
+  hinted: boolean;
+  streak: number;
   strength: number;
-  level: number;
+  due_at: string;
+  errorTypes: string[];
+}
+
+// api.ts 不在本次允许修改的文件内：这里直接调 /api/review/round，错误处理与 api.ts 的 req 一致。
+async function postRound(body: { word_id: number; answers: RoundAnswer[] }): Promise<RoundResult> {
+  let res: Response;
+  try {
+    res = await fetch('/api/review/round', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+  } catch {
+    throw new Error('无法连接到后端（POST /api/review/round）');
+  }
+  if (!res.ok) {
+    let msg = res.status + ' ' + res.statusText;
+    try {
+      const j = (await res.json()) as { error?: string };
+      if (j && j.error) msg = j.error;
+    } catch {
+      /* 非 JSON 错误体，沿用状态码文本 */
+    }
+    throw new Error('接口错误 ' + res.status + '：' + msg);
+  }
+  return (await res.json()) as RoundResult;
 }
 
 export default function ReviewView({ onClose }: { onClose: () => void }) {
@@ -40,11 +75,15 @@ export default function ReviewView({ onClose }: { onClose: () => void }) {
   const [choice, setChoice] = useState<string | null>(null);
   const [typed, setTyped] = useState('');
   const [hinted, setHinted] = useState(false);
-  const [submitting, setSubmitting] = useState(false);
+  const [settling, setSettling] = useState(false);
+  const [roundResult, setRoundResult] = useState<RoundResult | null>(null);
+  const [roundError, setRoundError] = useState('');
   const [tally, setTally] = useState({ n: 0, ok: 0 });
   const [remaining, setRemaining] = useState<number | null>(null);
   const startedAt = useRef(Date.now());
   const inputRef = useRef<HTMLInputElement | null>(null);
+  // 一个词的作答先攒在本地，全部答完再一次性提交 /api/review/round
+  const answersRef = useRef<RoundAnswer[]>([]);
 
   const resetAnswer = useCallback(() => {
     setFeedback(null);
@@ -54,13 +93,26 @@ export default function ReviewView({ onClose }: { onClose: () => void }) {
     startedAt.current = Date.now();
   }, []);
 
+  const resetWord = useCallback(() => {
+    answersRef.current = [];
+    setRoundResult(null);
+    setRoundError('');
+    resetAnswer();
+  }, [resetAnswer]);
+
   const load = useCallback(async () => {
     setPhase('loading');
     setError('');
     setFeedback(null);
+    setRoundResult(null);
+    setRoundError('');
+    setTally({ n: 0, ok: 0 });
+    answersRef.current = [];
     try {
       const q = await api.reviewQueue(20);
-      setQueue(q);
+      // 防御：后端每个到期词都应有题；万一某词 0 题，直接过滤掉，避免面板空白卡死
+      const words = q.words.filter((w) => pickItems(w.items).length > 0);
+      setQueue({ ...q, words, batchSize: words.length });
       setWi(0);
       setQi(0);
       resetAnswer();
@@ -79,8 +131,9 @@ export default function ReviewView({ onClose }: { onClose: () => void }) {
   const word = words[wi];
   const items = useMemo(() => (word ? pickItems(word.items) : []), [word]);
   const item: QuizItem | undefined = items[qi];
+  const isLast = !!item && qi + 1 >= items.length;
 
-  // 听音题：进入题目自动朗读
+  // 听音题：进入题目自动朗读（listening 数据本轮后端不抽，保留兼容）
   useEffect(() => {
     if (item && item.item_type === 'listening') speak(item.prompt);
   }, [item]);
@@ -89,39 +142,47 @@ export default function ReviewView({ onClose }: { onClose: () => void }) {
     if (item && item.item_type === 'spelling' && !feedback) inputRef.current?.focus();
   }, [item, feedback]);
 
-  const submit = useCallback(
-    async (correct: boolean) => {
-      if (!item || !word || feedback || submitting) return;
-      setSubmitting(true);
-      const elapsed = Date.now() - startedAt.current;
-      const base: Feedback = {
-        correct,
-        answer: item.answer,
-        errorType: '',
-        strength: word.strength,
-        level: word.level,
-      };
-      setFeedback(base);
-      setTally((t) => ({ n: t.n + 1, ok: t.ok + (correct ? 1 : 0) }));
+  // 一轮结算：一个词的全部题目答完后只调一次；失败时保留本地答案，可重试
+  const settleRound = useCallback(
+    async (target: QueueWord, answers: RoundAnswer[]) => {
+      setSettling(true);
+      setRoundError('');
       try {
-        const r = await api.submitReview({
-          word_id: word.id,
-          item_type: item.item_type,
-          correct,
-          elapsed_ms: elapsed,
-          hinted,
-        });
-        setFeedback({ ...base, errorType: r.errorType, strength: r.strength, level: r.level });
-        // 即时把新强度写回星空
-        useWV.getState().patchStrength(word.id, r.strength, r.level);
+        const r = await postRound({ word_id: target.id, answers });
+        setRoundResult(r);
+        // 即时把新强度写回星空；同时更新本地队列里的这个词，供后续展示
+        useWV.getState().patchStrength(target.id, r.strength, r.levelAfter);
+        setQueue((q) =>
+          q ? { ...q, words: q.words.map((x, i) => (i === wi ? { ...x, strength: r.strength, level: r.levelAfter } : x)) } : q,
+        );
+        void useWV.getState().loadStats();
       } catch (e) {
-        useWV.getState().setToast('提交失败：' + errText(e) + '（本题进度未保存）');
+        setRoundError(errText(e));
       } finally {
-        setSubmitting(false);
+        setSettling(false);
       }
     },
-    [item, word, feedback, submitting, hinted],
+    [wi],
   );
+
+  const answer = useCallback(
+    (correct: boolean) => {
+      if (!item || !word || feedback || settling) return;
+      const elapsed = Date.now() - startedAt.current;
+      setFeedback({ correct, answer: item.answer });
+      setTally((t) => ({ n: t.n + 1, ok: t.ok + (correct ? 1 : 0) }));
+      answersRef.current = answersRef.current.concat([
+        { item_type: item.item_type, correct, hinted, elapsed_ms: elapsed },
+      ]);
+      // 最后一题答完 → 这一轮结束，提交结算（前面各题都只在本地记录）
+      if (qi + 1 >= items.length) void settleRound(word, answersRef.current);
+    },
+    [item, word, feedback, settling, hinted, qi, items.length, settleRound],
+  );
+
+  const retrySettle = useCallback(() => {
+    if (word) void settleRound(word, answersRef.current);
+  }, [word, settleRound]);
 
   const next = useCallback(() => {
     if (!word) return;
@@ -130,10 +191,14 @@ export default function ReviewView({ onClose }: { onClose: () => void }) {
       resetAnswer();
       return;
     }
-    if (wi + 1 < words.length) {
-      setWi(wi + 1);
+    if (roundError) return; // 结算没成功时只能「重试结算」，不能把这一轮当成已提交
+    if (settling || !roundResult) return;
+    let nwi = wi + 1;
+    while (nwi < words.length && pickItems(words[nwi].items).length === 0) nwi += 1;
+    if (nwi < words.length) {
+      setWi(nwi);
       setQi(0);
-      resetAnswer();
+      resetWord();
       return;
     }
     setPhase('batchDone');
@@ -147,25 +212,28 @@ export default function ReviewView({ onClose }: { onClose: () => void }) {
       }
       void useWV.getState().loadStats();
     })();
-  }, [word, words.length, wi, qi, items.length, resetAnswer]);
+  }, [word, words, wi, qi, items.length, roundResult, roundError, settling, resetAnswer, resetWord]);
 
-  // 键盘：答完后回车/空格进入下一题
+  // 键盘：答完后回车/空格进入下一题；结算失败时回车重试结算
   useEffect(() => {
     const h = (e: KeyboardEvent) => {
       if (!feedback) return;
       if (e.key === 'Enter' || e.key === ' ') {
         e.preventDefault();
-        next();
+        if (roundError) void retrySettle();
+        else next();
       }
     };
     window.addEventListener('keydown', h);
     return () => window.removeEventListener('keydown', h);
-  }, [feedback, next]);
+  }, [feedback, roundError, retrySettle, next]);
 
   const isSpelling = !!item && (item.options.length === 0 || item.item_type === 'spelling');
   const isListening = !!item && item.item_type === 'listening';
   const totalQ = words.length;
   const progress = totalQ ? ((wi + (feedback ? 1 : 0)) / totalQ) * 100 : 0;
+  const shownStrength = roundResult ? roundResult.strength : word ? word.strength : 0;
+  const shownLevel = roundResult ? roundResult.levelAfter : word ? word.level : 0;
 
   return (
     <div className="overlay">
@@ -174,7 +242,7 @@ export default function ReviewView({ onClose }: { onClose: () => void }) {
           <div>
             <b>复习</b>
             <span className="panel-sub">
-              第 {Math.min(wi + 1, Math.max(totalQ, 1))}/{totalQ} 个词 · 本批已答 {tally.n} 题 · 正确 {tally.ok}
+              第 {Math.min(wi + 1, Math.max(totalQ, 1))}/{totalQ} 个词 · 本批已答 {tally.n} 题 · 正确 {tally.ok} · 每个词一轮结算
             </span>
           </div>
           <div className="panel-actions">
@@ -213,7 +281,7 @@ export default function ReviewView({ onClose }: { onClose: () => void }) {
               <span className="quiz-major">{word.scenario_major || '未分类'}{word.scenario_minor ? ' / ' + word.scenario_minor : ''}</span>
               <span className="quiz-type">{itemZh(item.item_type)}</span>
               <span className="quiz-idx">第 {qi + 1}/{items.length} 题</span>
-              <span className="quiz-strength">强度 {word.strength.toFixed(2)} · L{word.level}</span>
+              <span className="quiz-strength">强度 {shownStrength.toFixed(2)} · L{shownLevel}</span>
             </div>
 
             {isListening ? (
@@ -241,10 +309,10 @@ export default function ReviewView({ onClose }: { onClose: () => void }) {
                     <button
                       key={opt}
                       className={cls}
-                      disabled={!!feedback || submitting}
+                      disabled={!!feedback || settling}
                       onClick={() => {
                         setChoice(opt);
-                        void submit(opt === item.answer);
+                        answer(opt === item.answer);
                       }}
                     >
                       {opt}
@@ -258,7 +326,7 @@ export default function ReviewView({ onClose }: { onClose: () => void }) {
                 onSubmit={(e) => {
                   e.preventDefault();
                   if (!feedback && typed.trim()) {
-                    void submit(typed.trim().toLowerCase() === item.answer.trim().toLowerCase());
+                    answer(typed.trim().toLowerCase() === item.answer.trim().toLowerCase());
                   }
                 }}
               >
@@ -284,26 +352,50 @@ export default function ReviewView({ onClose }: { onClose: () => void }) {
             )}
 
             {isSpelling && hinted && !feedback ? (
-              <div className="hint-line">音标：{item.source_ref || '（该词无音标数据）'}　（本次记为「使用提示」）</div>
+              <div className="hint-line">音标：{item.source_ref || '（该词无音标数据）'}　（本次记为「使用提示」，本轮不升级）</div>
             ) : null}
 
             {feedback ? (
               <div className={'verdict ' + (feedback.correct ? 'ok' : 'bad')}>
                 <b>{feedback.correct ? '回答正确' : '回答错误'}</b>
                 {!feedback.correct ? <span>　正确答案：<em>{feedback.answer}</em></span> : null}
-                <span className="verdict-meta">
-                  强度 {feedback.strength.toFixed(2)} · L{feedback.level}
-                  {!feedback.correct && feedback.errorType ? ' · 错误类型 ' + feedback.errorType : ''}
-                </span>
+                {isLast ? (
+                  settling ? (
+                    <span className="verdict-meta">本轮结算中…</span>
+                  ) : roundError ? (
+                    <span className="verdict-meta">结算失败：{roundError}</span>
+                  ) : roundResult ? (
+                    <span className="verdict-meta">
+                      本轮 {roundResult.correctCount}/{roundResult.total} 对 · 强度 {roundResult.strength.toFixed(2)} · L
+                      {roundResult.levelBefore}→L{roundResult.levelAfter}
+                      {roundResult.hinted ? ' · 用过提示/看过答案，本轮不升级' : ''}
+                      {roundResult.errorTypes.length
+                        ? ' · 错误类型 ' + roundResult.errorTypes.map(errZh).join('、')
+                        : ''}
+                    </span>
+                  ) : (
+                    <span className="verdict-meta">正在结算本轮…</span>
+                  )
+                ) : (
+                  <span className="verdict-meta">已记录，这个词答完后统一结算一轮</span>
+                )}
                 {word.examples && word.examples.length > 0 ? (
                   <div className="verdict-example">
                     <div className="ex-en">{word.examples[0].en}</div>
                     {word.examples[0].zh ? <div className="ex-zh">{word.examples[0].zh}</div> : null}
                   </div>
                 ) : null}
-                <button className="btn primary" onClick={next}>
-                  {qi + 1 < items.length ? '下一题（回车）' : wi + 1 < words.length ? '下一个词（回车）' : '完成本批（回车）'}
-                </button>
+                {isLast ? (
+                  roundError ? (
+                    <button className="btn primary" onClick={retrySettle}>重试结算</button>
+                  ) : (
+                    <button className="btn primary" disabled={settling || !roundResult} onClick={next}>
+                      {wi + 1 < words.length ? '下一个词（回车）' : '完成本批（回车）'}
+                    </button>
+                  )
+                ) : (
+                  <button className="btn primary" onClick={next}>下一题（回车）</button>
+                )}
               </div>
             ) : null}
 
@@ -324,6 +416,7 @@ export default function ReviewView({ onClose }: { onClose: () => void }) {
                 本批 {tally.n} 题，正确 {tally.ok} 题
                 {tally.n ? '（正确率 ' + Math.round((tally.ok / tally.n) * 100) + '%）' : ''}。
               </p>
+              <p>按词结算：全对升一级、错多于对退一级，用过提示/看过答案本轮不升级。</p>
               <p>
                 {remaining === null ? '正在查询剩余到期数量…' : '还剩 ' + remaining + ' 个到期，继续吗？'}
               </p>

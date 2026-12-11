@@ -12,7 +12,9 @@ export default function AssessmentView({ onClose }: { onClose: () => void }) {
   const [picked, setPicked] = useState<string | null>(null);
   const [phase, setPhase] = useState<Phase>('loading');
   const [error, setError] = useState('');
-  const [result, setResult] = useState<{ total: number; preKnown: number } | null>(null);
+  const [result, setResult] = useState<{ total: number; preKnown: number; skipped: number; correctTotal: number } | null>(
+    null,
+  );
   const answers = useRef<{ word_id: number; correct: boolean }[]>([]);
   const timer = useRef<number | null>(null);
 
@@ -49,10 +51,24 @@ export default function AssessmentView({ onClose }: { onClose: () => void }) {
     async (all: { word_id: number; correct: boolean }[]) => {
       setPhase('submitting');
       try {
-        const r = await api.submitAssessment(all);
-        setResult({ total: r.total, preKnown: r.preKnown });
+        // 后端本轮新增 skipped / correctTotal：已进入复习（total_reviews>0 或 level>0）的词
+        // 自评不会覆盖其 level/strength，但作答结果仍计入 correctTotal 供展示。
+        // api.ts/types.ts 不在本次可改文件内，这里用局部断言接收新字段。
+        const r = (await api.submitAssessment(all)) as {
+          ok: boolean;
+          total: number;
+          preKnown: number;
+          skipped?: number;
+          correctTotal?: number;
+        };
+        setResult({
+          total: r.total,
+          preKnown: r.preKnown,
+          skipped: r.skipped || 0,
+          correctTotal: r.correctTotal == null ? r.preKnown : r.correctTotal,
+        });
         setPhase('done');
-        // 自评会改写 level/strength，重新拉一次星空让亮度同步
+        // 自评会改写未复习词的 level/strength，重新拉一次星空让亮度同步
         void useWV.getState().reloadAll();
       } catch (e) {
         setError(errText(e));
@@ -143,12 +159,18 @@ export default function AssessmentView({ onClose }: { onClose: () => void }) {
             <div className="done-box">
               <h3>自评完成</h3>
               <p className="big-line">
-                认识 <b>{result.preKnown}</b> / {result.total} 个
+                答对（认识） <b>{result.correctTotal}</b> / {result.total} 个
               </p>
               <p>
-                正确率 {result.total ? Math.round((result.preKnown / result.total) * 100) : 0}%。
-                已按结果写入你的初始 level 与 strength，星空亮度已同步更新。
+                正确率 {result.total ? Math.round((result.correctTotal / result.total) * 100) : 0}%。
+                已按结果写入新词的初始 level 与 strength，星空亮度已同步更新。
               </p>
+              {result.skipped > 0 ? (
+                <p>
+                  其中 {result.skipped} 个词已在复习中（有复习记录或已升级），本次自评不会覆盖它们的 level/强度，
+                  避免自评把已复习的词静默降级。
+                </p>
+              ) : null}
               <div className="row">
                 <button className="btn primary" onClick={() => void load()}>再测一次</button>
                 <button className="btn" onClick={onClose}>返回星空</button>

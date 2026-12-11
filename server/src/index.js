@@ -285,17 +285,26 @@ app.get('/api/assessment', (req, res) => {
   const per = Math.max(1, Math.ceil(count / BANDS.length));
   const picked = [];
   const seen = new Set();
-  for (const band of BANDS) {
-    if (picked.length >= count) break;
-    const rows = db.prepare('SELECT * FROM words WHERE in_cet6 = 1 AND translation != \'\' ' +
-                            'AND (frq = 0 OR (frq >= ? AND frq <= ?)) ORDER BY RANDOM() LIMIT ?')
-      .all(band[0], band[1], per * 4);
+  const addRows = (rows) => {
     for (const r of rows) {
       if (picked.length >= count) break;
       if (seen.has(r.id)) continue;
       seen.add(r.id);
       picked.push(r);
     }
+  };
+  // 分档抽样：每档只取 frq 落在该档内的词。原来写成 `frq = 0 OR (frq BETWEEN ...)`，
+  // 害得 90 个「无词频」词被塞进每一个档；现在 frq=0 不参与分档，分档后单独兜底。
+  for (const band of BANDS) {
+    if (picked.length >= count) break;
+    addRows(db.prepare('SELECT * FROM words WHERE in_cet6 = 1 AND translation != \'\' ' +
+                       'AND frq >= ? AND frq <= ? ORDER BY RANDOM() LIMIT ?')
+      .all(band[0], band[1], per * 4));
+  }
+  // frq=0 的词单独兜底（共 90 个），不影响 60 题总数
+  if (picked.length < count) {
+    addRows(db.prepare('SELECT * FROM words WHERE in_cet6 = 1 AND translation != \'\' ' +
+                       'AND frq = 0 ORDER BY RANDOM() LIMIT ?').all(count * 2));
   }
   let guard = 0;
   while (picked.length < count && guard++ < 12) {
@@ -323,26 +332,111 @@ app.get('/api/assessment', (req, res) => {
 
 app.post('/api/assessment/submit', (req, res) => {
   const answers = Array.isArray(req.body && req.body.answers) ? req.body.answers : [];
-  const upd = db.prepare('UPDATE review_states SET pre_known = ?, level = ?, strength = ?, ' +
+  const upd = db.prepare('UPDATE review_states SET pre_known = ?, level = ?, strength = ?, streak = 0, ' +
                          'due_at = ?, last_review_at = ? WHERE word_id = ?');
   const nowISO = isoUtc();
   let known = 0;
+  let skipped = 0;
+  let correctTotal = 0;
   tx(() => {
     for (const a of answers) {
+      const st = q.state.get(a.word_id);
+      if (a.correct) correctTotal += 1;
+      // 已进入复习的词（有复习记录或 level>0）不再被自评静默降级：整条状态写入跳过。
+      // 选「跳过」而不是「取 max 合并」：自评只负责给新词定初始水平；
+      // 已复习词的 level/strength/due 只由复习（round/submit）决定。
+      if (st && (st.total_reviews > 0 || Number(st.level) > 0)) { skipped += 1; continue; }
       const lv = a.correct ? 2 : 0;
       if (a.correct) known += 1;
-      upd.run(a.correct ? 1 : 0, lv, a.correct ? 0.55 : 0.05, dueAt(lv), nowISO, a.word_id);
+      upd.run(a.correct ? 1 : 0, lv, a.correct ? 0.55 : 0.05,
+              a.correct ? dueAt(2) : nowISO, nowISO, a.word_id);
     }
   });
-  res.json({ ok: true, total: answers.length, preKnown: known });
+  // preKnown = 本轮「新词」答对的个数（写进 pre_known 的那些）；
+  // correctTotal = 本轮答对总数（含已复习词的作答，用于前端展示，不改这些词的状态）。
+  res.json({ ok: true, total: answers.length, preKnown: known, skipped, correctTotal });
 });
 
 // ---------------------------------------------------------------- 复习
-function itemsForWord(w, baseTypes) {
+function shuffled(arr) {
+  const a = arr.slice();
+  for (let i = a.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [a[i], a[j]] = [a[j], a[i]];
+  }
+  return a;
+}
+
+// 「中译英选词」的英文干扰项：同情景优先、词长接近的其他词；没有题库时也能生成题目。
+function distractorLemmas(wordRow, n) {
+  const want = n || 3;
+  const correct = String(wordRow.lemma || '');
+  const len = correct.length;
+  const lo = Math.max(2, Math.floor(len * 0.6));
+  const hi = Math.max(lo + 2, Math.ceil(len * 1.6));
+  const out = [];
+  const pick = (sql, params) => {
+    for (const row of db.prepare(sql).all(...params)) {
+      if (row.lemma && row.lemma !== correct && !out.includes(row.lemma)) out.push(row.lemma);
+      if (out.length >= want) return;
+    }
+  };
+  pick('SELECT lemma FROM words WHERE id != ? AND lemma != \'\' AND scenario_major = ? ' +
+       'AND LENGTH(lemma) BETWEEN ? AND ? ORDER BY ABS(LENGTH(lemma) - ?), RANDOM() LIMIT 12',
+       [wordRow.id, wordRow.scenario_major, lo, hi, len]);
+  pick('SELECT lemma FROM words WHERE id != ? AND lemma != \'\' AND LENGTH(lemma) BETWEEN ? AND ? ' +
+       'ORDER BY ABS(LENGTH(lemma) - ?), RANDOM() LIMIT 12', [wordRow.id, lo, hi, len]);
+  let guard = 0;
+  while (out.length < want && guard++ < 12) {
+    const r = db.prepare('SELECT lemma FROM words WHERE id != ? AND lemma != \'\' ORDER BY RANDOM() LIMIT 1').get(wordRow.id);
+    if (!r || !r.lemma || out.includes(r.lemma)) continue;
+    out.push(r.lemma);
+  }
+  return out.slice(0, want);
+}
+
+// 无题库时的「英译中选义」题
+function meaningEn2ZhItem(w) {
+  const correct = firstLine(w.translation);
+  if (!correct) return null;
+  return { item_type: 'meaning_en2zh', prompt: w.lemma,
+           options: shuffled([correct].concat(distractorTranslations(w, 3))),
+           answer: correct, source: 'glossary', source_ref: '' };
+}
+
+// 无题库时的「中译英选词」题（L4–6 基础池与 meaning 错题补救会用到）
+function meaningZh2EnItem(w) {
+  const prompt = firstLine(w.translation);
+  if (!prompt || !w.lemma) return null;
+  return { item_type: 'meaning_zh2en', prompt,
+           options: shuffled([w.lemma].concat(distractorLemmas(w, 3))),
+           answer: w.lemma, source: 'glossary', source_ref: '' };
+}
+
+// 本轮为一个词生成 2–3 道题。顺序由 pickItemTypes 决定：错误类型补练在前，level 基础池补足。
+// listening 的数据保留在 quiz_items（500 句），但本轮不接入：前端还没有音频题设计，task-8 再定。
+function itemsForWord(w) {
+  const st = q.state.get(w.id) || {};
   const weak = q.errors.all(w.id).map(e => e.error_type);
-  const chosen = pickItemTypes(weak, baseTypes);
+  const chosen = pickItemTypes(weak, st.level || 0);
   const out = [];
   for (const t of chosen) {
+    if (t === 'context') {
+      // 语境题：直接用 quiz_items 里现成的挖空句（旧实现把它 fallback 成单词本身，原句被丢弃）；
+      // 选项和答案用该词的中文释义，使它成为一道可作答的「语境选义」题。
+      const row = db.prepare("SELECT * FROM quiz_items WHERE word_id = ? AND item_type = 'context' LIMIT 1").get(w.id);
+      const correct = firstLine(w.translation);
+      if (row && row.prompt && correct) {
+        out.push({ item_type: 'context', prompt: row.prompt,
+                   options: shuffled([correct].concat(distractorTranslations(w, 3))),
+                   answer: correct, source: row.source || 'exam', source_ref: row.source_ref || '' });
+        continue;
+      }
+      // 该词没有语境题（只有 479 个词有）→ 回退到词义题，不把单词本身冒充语境
+      const fallback = meaningEn2ZhItem(w);
+      if (fallback) out.push(fallback);
+      continue;
+    }
     const row = db.prepare('SELECT * FROM quiz_items WHERE word_id = ? AND item_type = ? LIMIT 1').get(w.id, t);
     if (row) {
       out.push({ item_type: row.item_type, prompt: row.prompt,
@@ -350,33 +444,33 @@ function itemsForWord(w, baseTypes) {
                  source: row.source, source_ref: row.source_ref });
       continue;
     }
-    if (t === 'meaning_en2zh' || t === 'context') {
-      const correct = firstLine(w.translation);
-      if (!correct) continue;
-      const opts = [correct].concat(distractorTranslations(w, 3));
-      for (let i = opts.length - 1; i > 0; i--) {
-        const j = Math.floor(Math.random() * (i + 1));
-        [opts[i], opts[j]] = [opts[j], opts[i]];
-      }
-      out.push({ item_type: 'meaning_en2zh', prompt: w.lemma, options: opts,
-                 answer: correct, source: 'glossary', source_ref: '' });
+    if (t === 'meaning_en2zh') {
+      const it = meaningEn2ZhItem(w);
+      if (it) out.push(it);
+    } else if (t === 'meaning_zh2en') {
+      const it = meaningZh2EnItem(w);
+      if (it) out.push(it);
     } else if (t === 'spelling') {
+      if (!firstLine(w.translation)) continue;
       out.push({ item_type: 'spelling', prompt: firstLine(w.translation), options: [],
                  answer: w.lemma, source: 'glossary', source_ref: w.phonetic || '' });
     }
+    // collocation 没有题库/搭配数据时不出题，不编造搭配
   }
   return out;
 }
+
+// 到期队列条件：lit 词、复习过的词、自评认识过的词，以及自评答错（strength 0.05、due=now）的词。
+// 最后一项 OR s.strength > 0 是 M0 补的：旧条件让 5,535 个非 lit 六级词自评答错后永远进不了队列。
+const QUEUE_WHERE = 's.due_at <= ? AND (w.lit = 1 OR s.total_reviews > 0 OR s.pre_known = 1 OR s.strength > 0)';
 
 app.get('/api/review/queue', (req, res) => {
   const size = Math.min(Number(req.query.size || 20), 100);
   const nowISO = isoUtc();
   const rows = db.prepare('SELECT w.* FROM words w JOIN review_states s ON s.word_id = w.id ' +
-                          'WHERE s.due_at <= ? AND (w.lit = 1 OR s.total_reviews > 0 OR s.pre_known = 1) ' +
-                          'ORDER BY s.due_at ASC LIMIT ?').all(nowISO, size);
+                          'WHERE ' + QUEUE_WHERE + ' ORDER BY s.due_at ASC LIMIT ?').all(nowISO, size);
   const dueTotal = db.prepare('SELECT COUNT(*) c FROM words w JOIN review_states s ON s.word_id = w.id ' +
-                              'WHERE s.due_at <= ? AND (w.lit = 1 OR s.total_reviews > 0 OR s.pre_known = 1)')
-    .get(nowISO).c;
+                              'WHERE ' + QUEUE_WHERE).get(nowISO).c;
   const words = rows.map(w => {
     const st = q.state.get(w.id) || {};
     return {
@@ -386,7 +480,7 @@ app.get('/api/review/queue', (req, res) => {
       strength: st.strength == null ? 0 : st.strength,
       level: st.level == null ? 0 : st.level,
       examples: q.examples.all(w.id).slice(0, 1),
-      items: itemsForWord(w, ['meaning_en2zh', 'spelling', 'collocation']),
+      items: itemsForWord(w),
     };
   });
   res.json({ dueTotal, batchSize: words.length, words });
@@ -425,9 +519,74 @@ app.post('/api/review/submit', (req, res) => {
   res.json({ ok: true, level: lv, levelBefore: lvBefore, streak, strength, due_at: due, errorType: errType });
 });
 
+// 按「词」结算一轮：一个词 2–3 题全部答完后调用一次（ReviewView 使用）。
+// 旧 /api/review/submit 是单题接口，保留以兼容；但它每题都会 nextLevel+dueAt，同一词 3 题全对会连升 3 级，
+// 所以复习闭环必须按轮结算。
+//
+// 结算规则：
+//   - 本轮任一题 hinted（看过提示/答案）→ level 不变（不升级也不降级）；
+//   - 否则全对 → nextLevel(+1)；错多于对 → nextLevel(-1)；其余不变；
+//   - streak：全对 +1，否则清零；
+//   - strength：全对按 correct=true，其余按 correct=false（沿用旧接口「答错降强度」的语义）；
+//   - due_at：按新 level 的间隔重排。
+// 统计口径：total_reviews 按「轮」+1（不按题），total_correct 按本轮答对题数累加。
+app.post('/api/review/round', (req, res) => {
+  const body = req.body || {};
+  const wordId = body.word_id;
+  const answers = Array.isArray(body.answers) ? body.answers : [];
+  if (!wordId) return res.status(400).json({ error: 'word_id required' });
+  if (!answers.length) return res.status(400).json({ error: 'answers required' });
+  const st = q.state.get(wordId);
+  if (!st) return res.status(404).json({ error: 'state not found' });
+
+  const total = answers.length;
+  const correctCount = answers.filter(a => a && a.correct).length;
+  const anyHinted = answers.some(a => a && a.hinted);
+  const levelBefore = Number(st.level) || 0;
+  const allCorrect = correctCount === total && !anyHinted;
+  let levelAfter = levelBefore;
+  if (!anyHinted) {
+    if (allCorrect) levelAfter = nextLevel(levelBefore, true);
+    else if (total - correctCount > correctCount) levelAfter = nextLevel(levelBefore, false);
+  }
+  const streak = allCorrect ? (Number(st.streak) || 0) + 1 : 0;
+  const strength = strengthOf(levelAfter, streak, allCorrect);
+  const due = dueAt(levelAfter);
+  const nowISO = isoUtc();
+  const errorTypes = [];
+  tx(() => {
+    db.prepare('UPDATE review_states SET level=?, streak=?, due_at=?, last_review_at=?, ' +
+               'total_reviews=total_reviews+1, total_correct=total_correct+?, strength=?, ' +
+               'mastering=CASE WHEN ?>=5 THEN 1 ELSE mastering END WHERE word_id=?')
+      .run(levelAfter, streak, due, nowISO, correctCount, strength, levelAfter, wordId);
+    for (const a of answers) {
+      const itemType = String((a && a.item_type) || '');
+      const correct = !!(a && a.correct);
+      const hinted = a && a.hinted ? 1 : 0;
+      const elapsed = Number((a && a.elapsed_ms) || 0);
+      const errType = correct ? '' : (ITEM_ERROR[itemType] || 'meaning');
+      // 逐题写日志：hinted 保留；level_before/after 用「本轮」的结算值（不是每题推进后的值）
+      db.prepare('INSERT INTO review_logs(word_id, reviewed_at, item_type, correct, elapsed_ms, ' +
+                 'hinted, error_type, level_before, level_after) VALUES(?,?,?,?,?,?,?,?,?)')
+        .run(wordId, nowISO, itemType, correct ? 1 : 0, elapsed, hinted, errType, levelBefore, levelAfter);
+      if (!correct) {
+        // 错题才写错误类型，驱动下一轮首题；hinted 但答对不计错（但会阻止升级）
+        errorTypes.push(errType);
+        db.prepare('INSERT INTO error_stats(word_id, error_type, cnt) VALUES(?,?,1) ' +
+                   'ON CONFLICT(word_id, error_type) DO UPDATE SET cnt = cnt + 1').run(wordId, errType);
+      }
+    }
+  });
+  res.json({ ok: true, word_id: wordId, levelBefore, levelAfter, correctCount, total,
+             hinted: anyHinted, streak, strength, due_at: due,
+             errorTypes: [...new Set(errorTypes)] });
+});
+
 // ---------------------------------------------------------------- 导出
 app.get('/api/export/csv', (req, res) => {
-  const rows = db.prepare('SELECT w.lemma, w.phonetic, w.translation, w.scenario_major, w.scenario_minor, ' +
+  // 表头写的是 major/minor，SQL 也必须用同名 alias 返回，否则 r[h] 取不到 → 两列全空
+  const rows = db.prepare('SELECT w.lemma, w.phonetic, w.translation, ' +
+    'w.scenario_major AS major, w.scenario_minor AS minor, ' +
     's.level, s.streak, s.strength, s.due_at, s.last_review_at, s.total_reviews, s.total_correct, s.pre_known, ' +
     '(SELECT GROUP_CONCAT(error_type || \':\' || cnt, \'|\') FROM error_stats e WHERE e.word_id = w.id) AS errors ' +
     'FROM words w JOIN review_states s ON s.word_id = w.id ' +
