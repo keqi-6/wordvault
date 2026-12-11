@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import argparse
 import bz2
 import hashlib
 import json
@@ -20,7 +21,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import tatoeba_zh  # noqa: E402
 from common import (  # noqa: E402
-    BUILD, DB_PATH, DICT_JSON, EXAM_JSON, GEN_JSON, REL_JSON, SCEN_JSON, TATOEBA_DIR, VEC_JSON,
+    BUILD, DATA, DB_PATH, DICT_JSON, EXAM_JSON, GEN_JSON, REL_JSON, SCEN_JSON, TATOEBA_DIR, VEC_JSON,
     ensure_dirs, extract_pos, log, norm_word, read_json, split_translation, strip_pos,
 )
 
@@ -375,7 +376,294 @@ def build_quiz_items(
     return items
 
 
-def main() -> None:
+# ========================= 用户学习数据保护（M0） =========================
+#
+# 重建 wordvault.db 原本是「删库 → 建 schema → 重灌数据」，于是
+# review_states（level/streak/due_at/strength…）、review_logs、error_stats
+# 和 examples 里 is_machine=1 的机器译文全部被清空 —— 只要用户开始学习，
+# 任何一次管线重跑都会丢学习记录（docs/实现蓝图.md §8 风险表，等级「高」）。
+#
+# 现在的流程：
+#   旧库存在 → dump_user_state() 先落一份 JSON 快照到 data/backups/
+#            → 删库重建 → restore_user_state() 用新的 words.lemma→id 写回。
+# 快照按 lemma 而不是 word_id 保存：重建后 id 会漂移（词条增删、插入顺序变化），
+# lemma 是唯一稳定的键（words.lemma 有 UNIQUE 约束）。
+#
+# 时间口径：全部沿用旧库里的字符串（UTC，YYYY-MM-DDTHH:MM:SSZ，与
+# server/src/srs.js 的 isoUtc 一致），dump/restore 都不做时区转换。
+
+BACKUP_DIR = DATA / "backups"   # 默认 data/backups/，dump 时自动创建
+BACKUP_KEEP = 10                # 保留最近 N 份快照（--keep-backups 可覆盖）
+
+# 用户数据表清单：重建前 dump、重建后 restore 的对象。当前 4 类。
+# ⚠️ 新增用户表时（M3 计划里的 practice_sessions / practice_answers / wrong_book，
+#    以及任何 practice_* 表）必须同时做三件事：
+#      1) 把表加进本清单（并在此处注明读写口径）；
+#      2) 在 dump_user_state() 里读出、在 restore_user_state() 里写回；
+#      3) **不要**写进上面的 SCHEMA —— 这些表由服务端启动迁移创建。
+#    漏掉任何一步，重建库都会静默清空那张表。
+USER_DATA_TABLES = ("review_states", "review_logs", "error_stats", "examples:is_machine")
+
+
+def _table_exists(conn: sqlite3.Connection, name: str) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)
+    ).fetchone() is not None
+
+
+def _table_has_column(conn: sqlite3.Connection, table: str, column: str) -> bool:
+    return any(r[1] == column for r in conn.execute(f"PRAGMA table_info({table})"))
+
+
+def _prune_backups(backup_dir: Path, keep: int) -> None:
+    """只保留最近 keep 份 pre_rebuild_*.json（按修改时间倒序）。"""
+    if not keep or keep <= 0:
+        return
+    files = sorted(
+        Path(backup_dir).glob("pre_rebuild_*.json"),
+        key=lambda p: (p.stat().st_mtime_ns, p.name),
+        reverse=True,
+    )
+    for old in files[keep:]:
+        try:
+            old.unlink()
+        except OSError as exc:  # noqa: BLE001  清理失败不值得中断构建
+            log(f"  ⚠️ 旧快照清理失败 {old.name}: {exc}")
+
+
+def dump_user_state(
+    db_path: Path,
+    backup_dir: Path | None = None,
+    keep: int = BACKUP_KEEP,
+) -> dict:
+    """从旧库读出用户学习数据，写 JSON 快照并返回快照 dict。
+
+    旧库不存在 → 返回 {}（首次构建，没有可丢的数据）。
+    返回的 dict 与落盘 JSON 结构完全一致，_meta.backup_path 是快照路径，
+    调用方在恢复失败时用它告诉用户备份在哪。
+
+    快照结构（version 1）::
+
+        {"_meta": {"version","created_at","db_path","backup_path","tables","counts"},
+         "review_states":     [{lemma, level, streak, due_at, last_review_at,
+                                total_reviews, total_correct, strength, pre_known, mastering}],
+         "review_logs":       [{id, lemma, reviewed_at, item_type, correct, elapsed_ms,
+                                hinted, error_type, level_before, level_after}],
+         "error_stats":       [{lemma, error_type, cnt}],
+         "machine_examples":  [{lemma, en, zh, source, source_ref}]}
+    """
+    db_path = Path(db_path)
+    if not db_path.exists():
+        log(f"  旧库不存在（{db_path}），无需备份用户数据")
+        return {}
+
+    rows: dict[str, list[dict]] = {
+        "review_states": [], "review_logs": [], "error_stats": [], "machine_examples": [],
+    }
+    conn = sqlite3.connect(str(db_path))
+    conn.row_factory = sqlite3.Row
+    try:
+        # 显式读事务：四张表在同一个快照里读完，避免「读完状态后用户又复习一次」
+        # 造成跨表不一致。若服务端同时在写，本读者看到的是事务开始那一刻的一致视图；
+        # 快照之后的新记录不会进来 —— 这是备份的固有限制（见最终报告遗留风险）。
+        conn.execute("BEGIN")
+        if not _table_exists(conn, "words"):
+            log("  ⚠️ 旧库没有 words 表，跳过用户数据备份")
+            conn.rollback()
+            return {}
+
+        if _table_exists(conn, "review_states"):
+            rows["review_states"] = [dict(r) for r in conn.execute("""
+                SELECT w.lemma, s.level, s.streak, s.due_at, s.last_review_at,
+                       s.total_reviews, s.total_correct, s.strength, s.pre_known, s.mastering
+                FROM review_states s JOIN words w ON w.id = s.word_id
+                ORDER BY w.lemma
+            """)]
+        if _table_exists(conn, "review_logs"):
+            # 带上旧 id：新库日志表是空的，恢复时按 id 写入 —— 同一份快照重复
+            # restore 时 INSERT OR REPLACE 不会产生重复行（幂等）。
+            rows["review_logs"] = [dict(r) for r in conn.execute("""
+                SELECT l.id, w.lemma, l.reviewed_at, l.item_type, l.correct,
+                       l.elapsed_ms, l.hinted, l.error_type, l.level_before, l.level_after
+                FROM review_logs l JOIN words w ON w.id = l.word_id
+                ORDER BY l.id
+            """)]
+        if _table_exists(conn, "error_stats"):
+            rows["error_stats"] = [dict(r) for r in conn.execute("""
+                SELECT w.lemma, e.error_type, e.cnt
+                FROM error_stats e JOIN words w ON w.id = e.word_id
+                ORDER BY w.lemma, e.error_type
+            """)]
+        if _table_exists(conn, "examples") and _table_has_column(conn, "examples", "is_machine"):
+            rows["machine_examples"] = [dict(r) for r in conn.execute("""
+                SELECT w.lemma, e.en, e.zh, e.source, e.source_ref
+                FROM examples e JOIN words w ON w.id = e.word_id
+                WHERE e.is_machine = 1
+                ORDER BY w.lemma, e.en
+            """)]
+        conn.rollback()
+    finally:
+        conn.close()
+
+    backup_dir = Path(backup_dir) if backup_dir is not None else BACKUP_DIR
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    path = backup_dir / f"pre_rebuild_{stamp}.json"
+    n = 1
+    while path.exists():                      # 同一秒内多次 dump 不覆盖
+        path = backup_dir / f"pre_rebuild_{stamp}_{n}.json"
+        n += 1
+
+    counts = {k: len(v) for k, v in rows.items()}
+    snapshot = {
+        "_meta": {
+            "version": 1,
+            "created_at": iso(datetime.now(timezone.utc)),
+            "db_path": str(db_path),
+            "backup_path": str(path),
+            "tables": list(USER_DATA_TABLES),
+            "counts": counts,
+        },
+        **rows,
+    }
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(snapshot, f, ensure_ascii=False, separators=(",", ":"))
+    _prune_backups(backup_dir, keep)
+
+    detail = "，".join(f"{k} {v}" for k, v in counts.items() if v)
+    log(f"  用户数据快照: {path}（{detail or '无学习数据'}）")
+    return snapshot
+
+
+def restore_user_state(
+    conn: sqlite3.Connection,
+    snapshot: dict,
+    wid_map: dict[str, int],
+) -> dict:
+    """把快照写回重建后的库。wid_map 是新的 words.lemma → word_id 映射。
+
+    写入规则：
+      - review_states：INSERT OR REPLACE。新库为每个词插入了默认状态行
+        （level=0 / due=+90d），按 word_id 主键覆盖，不覆盖就等于全部重置；
+      - review_logs：保留旧 id 做 INSERT OR REPLACE（新库日志表为空），
+        同一份快照重复 restore 幂等，不会堆出重复行；
+      - error_stats：INSERT OR REPLACE（主键 word_id+error_type，天然幂等）；
+      - 机器译文：examples 表没有唯一键，按 (word_id, en) 判重后追加。
+        重建后若已有同句人工译文，则跳过该条机器译文（人工优先）。
+    快照里的 lemma 在新词表中不存在（词条被删）时跳过并计数，不报错。
+    """
+    stats = {
+        "review_states": 0, "review_logs": 0, "error_stats": 0,
+        "machine_examples": 0, "skipped_unknown_lemma": 0, "skipped_examples": 0,
+    }
+    if not snapshot:
+        log("  无用户数据快照，跳过恢复")
+        return stats
+
+    wid_map = wid_map or {}
+
+    # ---- review_states（覆盖新库默认行）----
+    srows = []
+    for st in snapshot.get("review_states") or []:
+        wid = wid_map.get(st.get("lemma"))
+        if wid is None:
+            stats["skipped_unknown_lemma"] += 1
+            continue
+        srows.append((
+            wid, st.get("level", 0), st.get("streak", 0), st.get("due_at"),
+            st.get("last_review_at"), st.get("total_reviews", 0),
+            st.get("total_correct", 0), st.get("strength", 0.0),
+            st.get("pre_known", 0), st.get("mastering", 0),
+        ))
+    conn.executemany(
+        "INSERT OR REPLACE INTO review_states(word_id,level,streak,due_at,last_review_at,"
+        "total_reviews,total_correct,strength,pre_known,mastering) VALUES(?,?,?,?,?,?,?,?,?,?)",
+        srows)
+    stats["review_states"] = len(srows)
+
+    # ---- review_logs（追加，保留旧 id 以便幂等）----
+    lrows, lrows_no_id = [], []
+    for lg in snapshot.get("review_logs") or []:
+        wid = wid_map.get(lg.get("lemma"))
+        if wid is None:
+            stats["skipped_unknown_lemma"] += 1
+            continue
+        body = (
+            wid, lg.get("reviewed_at"), lg.get("item_type"), lg.get("correct"),
+            lg.get("elapsed_ms", 0), lg.get("hinted", 0), lg.get("error_type", ""),
+            lg.get("level_before", 0), lg.get("level_after", 0),
+        )
+        if lg.get("id") is None:
+            lrows_no_id.append(body)          # 老快照没存 id：退化为纯追加
+        else:
+            lrows.append((lg["id"],) + body)
+    if lrows:
+        conn.executemany(
+            "INSERT OR REPLACE INTO review_logs(id,word_id,reviewed_at,item_type,correct,"
+            "elapsed_ms,hinted,error_type,level_before,level_after) VALUES(?,?,?,?,?,?,?,?,?,?)",
+            lrows)
+    if lrows_no_id:
+        conn.executemany(
+            "INSERT INTO review_logs(word_id,reviewed_at,item_type,correct,elapsed_ms,"
+            "hinted,error_type,level_before,level_after) VALUES(?,?,?,?,?,?,?,?,?)",
+            lrows_no_id)
+    stats["review_logs"] = len(lrows) + len(lrows_no_id)
+
+    # ---- error_stats ----
+    erows = []
+    for er in snapshot.get("error_stats") or []:
+        wid = wid_map.get(er.get("lemma"))
+        if wid is None:
+            stats["skipped_unknown_lemma"] += 1
+            continue
+        erows.append((wid, er.get("error_type"), er.get("cnt", 0)))
+    conn.executemany(
+        "INSERT OR REPLACE INTO error_stats(word_id,error_type,cnt) VALUES(?,?,?)", erows)
+    stats["error_stats"] = len(erows)
+
+    # ---- 机器译文（人工优先；(word_id,en) 判重）----
+    have = {(r[0], r[1]) for r in conn.execute("SELECT word_id, en FROM examples")}
+    xrows = []
+    for ex in snapshot.get("machine_examples") or []:
+        wid = wid_map.get(ex.get("lemma"))
+        if wid is None:
+            stats["skipped_unknown_lemma"] += 1
+            continue
+        key = (wid, ex.get("en") or "")
+        if key in have:
+            stats["skipped_examples"] += 1
+            continue
+        have.add(key)
+        xrows.append((wid, key[1], ex.get("zh", ""), ex.get("source", "mymemory"),
+                      ex.get("source_ref", ""), 1))
+    conn.executemany(
+        "INSERT INTO examples(word_id,en,zh,source,source_ref,is_machine) VALUES(?,?,?,?,?,?)",
+        xrows)
+    stats["machine_examples"] = len(xrows)
+
+    extra = ""
+    if stats["skipped_unknown_lemma"]:
+        extra += f"，跳过 {stats['skipped_unknown_lemma']} 条（新词表无此 lemma）"
+    if stats["skipped_examples"]:
+        extra += f"，跳过 {stats['skipped_examples']} 条机器译文（已有同句人工译文/已恢复）"
+    log(f"  恢复用户数据: review_states {stats['review_states']}，"
+        f"review_logs {stats['review_logs']}，error_stats {stats['error_stats']}，"
+        f"机器译文 {stats['machine_examples']}{extra}")
+    return stats
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description="把 data/build/*.json 装配成 data/wordvault.db")
+    parser.add_argument(
+        "--no-backup", action="store_true",
+        help="不备份用户学习数据（review_states/review_logs/error_stats/机器译文），重建会清空它们",
+    )
+    parser.add_argument(
+        "--keep-backups", type=int, default=BACKUP_KEEP,
+        help=f"保留最近 N 份用户数据快照，默认 {BACKUP_KEEP}",
+    )
+    args = parser.parse_args(argv)
+
     ensure_dirs()
     doc = read_json(DICT_JSON)
     rel = read_json(REL_JSON, {"edges": [], "satellites": [], "morphology": {}})
@@ -385,6 +673,21 @@ def main() -> None:
     gen = read_json(GEN_JSON, {"items": {}}).get("items", {})
     if not doc:
         raise SystemExit("请先运行 parse_dict.py")
+
+    # ---- 备份用户学习数据（必须在删库之前完成）----
+    # 备份失败/写盘失败时直接抛错，**不删库**：宁可不重建，也不静默丢学习记录。
+    snapshot: dict = {}
+    db_existed = DB_PATH.exists()
+    if args.no_backup:
+        if db_existed:
+            log("  ⚠️ --no-backup：跳过用户数据快照。本次重建会清空 "
+                "review_states / review_logs / error_stats 和 is_machine=1 的机器译文。")
+    elif db_existed:
+        snapshot = dump_user_state(DB_PATH, keep=args.keep_backups)
+        if not snapshot:
+            log("  ⚠️ 旧库存在但没有取到用户数据快照，重建将继续（无可恢复数据）")
+    else:
+        log("  旧库不存在（首次构建），无需备份用户数据")
 
     try:
         if DB_PATH.exists():
@@ -662,6 +965,27 @@ def main() -> None:
         ("total_words", str(len(entries))),
         ("cet6_words", str(sum(1 for e in entries if e.get("in_cet6")))),
     ])
+
+    # ---- 恢复用户学习数据（用新 words.lemma→id 映射写回）----
+    # 放在所有插入之后、提交之前：review_states 的默认行已经存在，
+    # INSERT OR REPLACE 把它们覆盖回用户原来的掌握度。
+    if snapshot:
+        try:
+            restore_stats = restore_user_state(conn, snapshot, wid)
+            conn.execute(
+                "INSERT INTO settings(key,value) VALUES(?,?)",
+                ("user_state_restored", json.dumps(restore_stats, ensure_ascii=False)),
+            )
+        except Exception:
+            # 不静默吞掉：把快照路径打出来再抛，用户据此可手工恢复。
+            backup_path = (snapshot.get("_meta") or {}).get("backup_path", "（未知）")
+            log("  ❌ 用户学习数据恢复失败！重建库未提交。")
+            log(f"     用户数据快照: {backup_path}")
+            log("     快照已保留，重跑管线成功后会用它恢复；也可手工导入。")
+            conn.rollback()
+            conn.close()
+            raise
+
     conn.commit()
     conn.execute("ANALYZE")
     conn.commit()

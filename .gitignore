@@ -9,6 +9,8 @@ docs/tour/video/
 data/*.db
 data/*.db-wal
 data/*.db-shm
+data/exam_audio/
+data/backups/
 data/*.log
 .venv/
 node_modules/
