@@ -34,21 +34,41 @@ export class OrbitCam {
   private lastPinch = 0;
   private downAt = 0;
   private moved = 0;
+  /** 本次按下以来产生过位移的 pointermove 帧数（拖拽判据：要连续 >2 帧） */
+  private moveFrames = 0;
+  /** 本次按下是否已满足「真实拖拽」判据并写过 lastInput（只写一次，避免每帧刷新） */
+  private dragCounted = false;
 
   constructor(camera: THREE.PerspectiveCamera, dom: HTMLElement) {
     this.camera = camera;
     this.dom = dom;
   }
 
-  private onPointerDown = (e: PointerEvent) => {
+  /**
+   * 记一次「用户真的动了相机」。
+   * 关键：**单击/轻点不算**。以前任意 pointerdown 都会写 lastInput，于是画布上点一颗联系星
+   * （选中词会随之改变）会被误判成"用户干预过相机"，自动对齐被永久跳过 —— 这就是
+   * 「关系跳转后选中词偏右」的候选机制（见 docs/接续说明.md §五 问题 1）。
+   * 现在只有「累计位移 > 6px 且跨 > 2 帧的真实拖拽」或「滚轮/双指缩放」才写。
+   */
+  private markUserInput(): void {
     this.lastInput = performance.now();
+  }
+
+  private onPointerDown = (e: PointerEvent) => {
     this.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
     if (this.pointers.size === 1) {
       this.downAt = Date.now();
       this.moved = 0;
+      this.moveFrames = 0;
+      this.dragCounted = false;
       this.dom.setPointerCapture(e.pointerId);
     }
-    if (this.pointers.size === 2) this.lastPinch = this.pinchDistance();
+    if (this.pointers.size === 2) {
+      // 双指手势是明确的用户操作（不是单击），从第二根手指按下起就算
+      this.markUserInput();
+      this.lastPinch = this.pinchDistance();
+    }
   };
 
   private onPointerMove = (e: PointerEvent) => {
@@ -62,13 +82,20 @@ export class OrbitCam {
     const dy = e.clientY - prev.y;
     this.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
     this.moved += Math.abs(dx) + Math.abs(dy);
+    if (dx !== 0 || dy !== 0) this.moveFrames += 1;
     if (this.pointers.size === 1) {
       this.wantTheta -= dx * 0.0055;
       this.wantPhi = clamp(this.wantPhi - dy * 0.0055, this.minPhi, this.maxPhi);
+      // 真实拖拽：累计位移 > 6px 且已经跨过 > 2 帧（避免把单击/手抖当成"用户干预"）
+      if (!this.dragCounted && this.moved > 6 && this.moveFrames > 2) {
+        this.dragCounted = true;
+        this.markUserInput();
+      }
     } else if (this.pointers.size === 2) {
       const d = this.pinchDistance();
       if (this.lastPinch > 0 && d > 0) {
         this.wantRadius = clamp(this.wantRadius * (this.lastPinch / d), this.minRadius, this.maxRadius);
+        if (Math.abs(d - this.lastPinch) > 0.5) this.markUserInput();
       }
       this.lastPinch = d;
     }
@@ -122,7 +149,10 @@ export class OrbitCam {
 
   private prevent = (e: Event) => e.preventDefault();
 
-  /** 用户最近一次拖拽/缩放的时刻（自动居中要避开用户操作） */
+  /**
+   * 用户最近一次**真实**拖拽/缩放的时刻（自动居中要避开用户操作）。
+   * 单击/轻点不更新它 —— 见 markUserInput() 的说明。
+   */
   lastUserInput(): number {
     return this.lastInput;
   }

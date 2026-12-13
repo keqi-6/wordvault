@@ -36,8 +36,13 @@ const MOTION_MS = 720;
 const HERO_FRAME = 0.45;
 /** 选中词放在画面中心偏下：注视点上抬这么多倍"可见半高" */
 const HERO_BIAS = 0.14;
-/** 取景中心里"选中词本身"的权重（其余给"选中词+联系词"的质心） */
-const HERO_CENTER_W = 0.65;
+/**
+ * 取景中心里"选中词本身"的权重（其余给"选中词+联系词"的质心）。
+ * = 1 表示「先把选中词放到画面中心，再按最远联系词决定距离」：联系词仍然全部纳入取景
+ * （距离 d 按最远联系词算），但不再用质心把选中的词挤偏。
+ * 这里曾是 0.65 → 选中词被质心带偏 1.4%~3.6%（biological→biology 实测 +3.2%）。
+ */
+const HERO_CENTER_W = 1.0;
 
 /** 联系词向选中词靠拢的比例，以及离选中词的硬上限（相对当前层级半径） */
 const PULL_RATIO = 0.35;
@@ -543,6 +548,15 @@ export default function SkyView() {
       if (!c) return;
       c.pendingHover = x < -1e4 ? null : { x, y };
     };
+    // selectedAt = 「这次选中从哪一刻开始」。自动对齐/自校正的判据里都要跟 cam.lastUserInput()
+    // 比大小：selectedAt 必须写死在「选中发生的那一刻」，否则点击选中与随后的 pointer 事件会有
+    // 毫秒级竞争（用户单击被当成动过相机 → 自动对齐被永久跳过，见 docs/接续说明.md §五）。
+    // 这里直接订阅 store：任何入口（画布点星 / 面板 chip / 搜索 / 回退）改变 selected 时同步写。
+    const unsubSelect = useWV.subscribe((s, prev) => {
+      if (s.selected === prev.selected) return;
+      const c = ctxRef.current;
+      if (c) c.selectedAt = performance.now();
+    });
 
     const ro = new ResizeObserver(() => {
       const c = ctxRef.current;
@@ -784,6 +798,7 @@ export default function SkyView() {
       renderer.domElement.removeEventListener('dblclick', onDblClick);
       window.clearInterval(watchdog);
       ro.disconnect();
+      unsubSelect();
       cam.detach();
       disposeGroup(focusGroup);
       disposeLabels();
@@ -1909,9 +1924,11 @@ export default function SkyView() {
   }
 
   /**
-   * 保证「选中的那颗星」在视野中心 ±15% 以内：
+   * 保证「选中的那颗星」在**可见画布水平方向** ±6% 以内：
    * 任何别的相机动作把它挤走（或飞行未收敛就被打断）时，自动再定位一次。
-   * 用户自己拖拽/缩放之后 1.5s 内不抢相机；每次选中最多自校正 3 次。
+   * 判据口径与 HUD 的「选中词偏 x%」一致（相对可见区宽度、不含右侧面板）：
+   * 竖方向有意的 HERO_BIAS（选中词略低于画面中心）不参与判据，否则每次选中都会误触发。
+   * 用户自己**真实拖拽/滚轮**之后不抢相机（单击不算）；每次选中最多自校正 3 次。
    */
   function enforceFocusCentered(): void {
     const ctx = ctxRef.current;
@@ -1922,6 +1939,7 @@ export default function SkyView() {
     const now = performance.now();
     if (now - ctx.selectedAt < 700) return;
     // 选中之后用户自己拖拽/缩放过，就认为他是在自由探索，不再抢相机
+    // （controls.ts 只在「真实拖拽 >6px 且 >2 帧」或滚轮/双指缩放时更新 lastUserInput，单击不更新）
     if (ctx.cam.lastUserInput() > ctx.selectedAt) return;
     if (now - ctx.reassertAt < 1500) return;
     if (ctx.reassertCount >= 3) return;
@@ -1930,12 +1948,10 @@ export default function SkyView() {
     syncCamera();
     const s = { x: 0, y: 0, z: 0 };
     const visible = project(p, s);
-    const minSide = Math.min(ctx.widthCss, ctx.heightCss);
     // 用"可见区中心"（右侧面板盖住的部分不算），否则自校正会把星推到面板底下
-    const off = visible
-      ? Math.hypot(s.x - ctx.viewCenterX, s.y - ctx.heightCss / 2) / minSide
-      : 1;
-    if (off <= 0.32) return;
+    const visW = Math.max(1, ctx.widthCss - ctx.panelW);
+    const off = visible ? Math.abs(s.x - ctx.viewCenterX) / visW : 1;
+    if (off <= 0.06) return;
     ctx.reassertAt = now;
     ctx.reassertCount += 1;
     // 优先重新框住"选中词 + 联系词"这一组，没有联系词时再退回居中该词
@@ -2463,13 +2479,21 @@ export default function SkyView() {
 
   function handleTap(x: number, y: number): void {
     const st = useWV.getState();
+    const c = ctxRef.current;
+    /** 选中词的那一刻先写 selectedAt：后面自动对齐拿它跟 lastUserInput() 比，绝不能被单击抢先 */
+    const markSelectMoment = () => {
+      if (c) c.selectedAt = performance.now();
+    };
     const lab = pickLabel(x, y);
     if (lab) {
       if (lab.kind === 'major') {
         if (st.level === 0) st.enterMajor(lab.key);
         else st.goTo(1);
       } else if (lab.kind === 'minor') st.enterMinor(lab.key);
-      else st.select(lab.key, false);
+      else {
+        markSelectMoment();
+        st.select(lab.key, false);
+      }
       return;
     }
     const star = pickStar(x, y);
@@ -2482,7 +2506,10 @@ export default function SkyView() {
     const wordsLevel = depth2 ? 2 : 1;
     if (st.level === 0) st.enterMajor(depth2 ? star.major : star.group);
     else if (st.level < wordsLevel) st.enterMinor(star.minor);
-    else st.select(star.lemma, false);
+    else {
+      markSelectMoment();
+      st.select(star.lemma, false);
+    }
   }
 
   // Esc 返回上一级
