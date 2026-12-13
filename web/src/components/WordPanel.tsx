@@ -63,7 +63,7 @@ export function splitSenseRows(
 
 function Section(props: {
   title: string;
-  hint?: string;
+  hint?: ReactNode;
   defaultOpen?: boolean;
   children: ReactNode;
 }) {
@@ -79,6 +79,19 @@ function Section(props: {
     </section>
   );
 }
+
+// 需求基线 §5：语法行为 / 语域与语用 / 概念与指代三项无开源数据，全部为模型生成，
+// 必须显式标注「机器生成」，不得与有数据支撑的字段混同。
+const MACHINE_BADGE = (
+  <span
+    className="badge"
+    data-testid="gen-machine-badge"
+    title="机器生成：该维度无开源数据，由模型生成，内容仅供参考"
+    style={{ color: 'var(--accent2)', borderColor: 'rgba(176, 124, 255, .45)' }}
+  >
+    机器生成
+  </span>
+);
 
 function Empty({ text = '待补充' }: { text?: string }) {
   return <div className="wempty">{text}</div>;
@@ -318,15 +331,15 @@ export default function WordPanel() {
             )}
           </Section>
 
-          <Section title="语法行为" hint="gen_syntax" defaultOpen={false}>
+          <Section title="语法行为" hint={MACHINE_BADGE} defaultOpen={false}>
             {detail.word.gen_syntax ? <div className="pre">{detail.word.gen_syntax}</div> : <Empty />}
           </Section>
 
-          <Section title="语域与语用" hint="gen_register" defaultOpen={false}>
+          <Section title="语域与语用" hint={MACHINE_BADGE} defaultOpen={false}>
             {detail.word.gen_register ? <div className="pre">{detail.word.gen_register}</div> : <Empty />}
           </Section>
 
-          <Section title="概念与指代" hint="gen_concept" defaultOpen={false}>
+          <Section title="概念与指代" hint={MACHINE_BADGE} defaultOpen={false}>
             {detail.word.gen_concept ? <div className="pre">{detail.word.gen_concept}</div> : <Empty />}
           </Section>
 
