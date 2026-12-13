@@ -163,6 +163,21 @@ npm --prefix web run build                                # tsc --noEmit + vite 
 
     python scripts\pipeline\run_all.py      # 依次跑 6 个步骤，约 25 秒
 
+## 快捷启动与分发（M5）
+
+> 面向「双击即用」的便携启动：根目录 `Start.bat` / `Stop.bat` / `Status.bat`，配置在 `settings.json`，
+> 后台进程日志在 `logs\`。完整说明（流程、参数、排障、合规边界）见 [分发与启动](docs/分发与启动.md)。
+
+    Start.bat      # 双击：后台启动后端（隐藏窗口）→ 等 /api/health → 自动打开 http://127.0.0.1:8787/
+    Stop.bat       # 双击：按 logs\server.pid 校验命令行后 taskkill /T /F；pid 失效时按端口兜底
+    Status.bat     # 双击：查看运行状态 / PID / 端口 / 健康检查 / 版本 / 日志路径
+
+- **依赖**：Node 22.5+（后端用内置 `node:sqlite`）。分发包自带 `runtime\node.exe`，无需安装；源码运行用 PATH 中的 node。
+- **配置**：`settings.json` 的 `port` / `host` / `open_browser` / `exam_db` / `exam_audio_root` / `log_keep`；环境变量 `PORT`、`WORDVAULT_ROOT`、`WORDVAULT_DB` 可覆盖。`exam_audio_root` 为空时沿用 `exam.db` 的 `audio_root`。
+- **日志**：`logs\server-<时间>.out.log` / `.err.log` 每次启动一份（保留最近 `log_keep` 份），`logs\server.pid` 记录 PID。
+- **分发**：`powershell -ExecutionPolicy Bypass -File scripts\make_dist.ps1 -Version 0.5.0 -Verify` 生成默认**代码包**（合规默认：**不含任何第三方数据**——不复制 `wordvault.db` / `exam.db` / 音频）；`-IncludeLocalData` 才复制本机数据库，`-WithAudio` 需配合它使用。**含数据/音频的包只能本机自用，禁止公开分发**。`-Zip` 输出 zip，`-Verify` 对含数据包执行 start → health → stop 运行验证。
+- **测试**：`powershell -ExecutionPolicy Bypass -File scripts\verify_launcher.ps1`（2026-12-13 实测 44 PASS / 0 FAIL，全部在 `%TEMP%` 副本上运行，不修改真实库）。
+
 ## 数据来源与许可
 
 > ⚠️ **本仓库不含任何第三方数据**（`.gitignore` 已排除 `data/raw/` 与 `data/*.db`）。

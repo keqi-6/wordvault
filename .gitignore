@@ -12,6 +12,10 @@ data/*.db-shm
 data/exam_audio/
 data/backups/
 data/*.log
+# 便携启动/打包的运行产物
+logs/
+dist-package/
+runtime/
 .venv/
 node_modules/
 web/dist/
